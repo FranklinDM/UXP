@@ -8854,7 +8854,7 @@ CSSParserImpl::ParseColorComponent(uint8_t& aComponent, Maybe<char> aSeparator)
     value = mToken.mNumber;
   } else if (IsCalcFunctionToken(mToken)) {
     nsCSSValue aValue;
-    if (!ParseCalc(aValue, VARIANT_LPN | VARIANT_CALC)) {
+    if (!ParseCalc(aValue, VARIANT_NUMBER)) {
       return false;
     }
     ReduceNumberCalcOps ops;
@@ -8890,7 +8890,7 @@ CSSParserImpl::ParseColorComponent(float& aComponent, Maybe<char> aSeparator)
     value = mToken.mNumber;
   } else if (IsCalcFunctionToken(mToken)) {
     nsCSSValue aValue;
-    if (!ParseCalc(aValue, VARIANT_LPN | VARIANT_CALC)) {
+    if (!ParseCalc(aValue, VARIANT_PERCENT)) {
       return false;
     }
     ReducePercentageCalcOps ops;
