@@ -189,6 +189,21 @@ struct nsPlaybackRequest
   nsCOMPtr<nsIMsgWindow> MsgWindow;
 };
 
+class nsMsgQuota final : public nsIMsgQuota {
+ public:
+  NS_DECL_ISUPPORTS
+  NS_DECL_NSIMSGQUOTA
+
+  nsMsgQuota(const nsACString &aName, const uint32_t &aUsage,
+             const uint32_t &aLimit);
+
+ protected:
+  ~nsMsgQuota();
+
+  nsCString mName;
+  uint32_t mUsage, mLimit;
+};
+
 class nsImapMailFolder :  public nsMsgDBFolder,
                           public nsIMsgImapMailFolder,
                           public nsIImapMailFolderSink,
@@ -499,8 +514,6 @@ protected:
   bool m_folderNeedsAdded;
   bool m_folderNeedsACLListed;
   bool m_performingBiff;
-  bool m_folderQuotaCommandIssued;
-  bool m_folderQuotaDataIsValid;
   bool m_updatingFolder;
   // These two vars are used to keep track of compaction state so we can know
   // when to send a done notification.
@@ -520,10 +533,10 @@ protected:
   // auto-sync (automatic message download) support
   RefPtr<nsAutoSyncState> m_autoSyncStateObj;
 
-  // Quota support
-  nsCString m_folderQuotaRoot;
-  uint32_t m_folderQuotaUsedKB;
-  uint32_t m_folderQuotaMaxKB;
+  // Quota support.
+  nsTArray<RefPtr<nsIMsgQuota>> m_folderQuota;
+  bool m_folderQuotaCommandIssued;
+  bool m_folderQuotaDataIsValid;
 
   // Pseudo-Offline Playback support
   nsPlaybackRequest *m_pendingPlaybackReq;

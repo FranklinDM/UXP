@@ -65,30 +65,79 @@ var gFolderPropsSink = {
       }
     },
 
-    setQuotaData : function(root, usedKB, maxKB)
+    setQuotaData : function(folderQuota)
     {
-      var quotaRoot = document.getElementById("quotaRoot");
-      if (quotaRoot)
-        quotaRoot.setAttribute("value", '"' + root + '"');
+      let quotaDetails = document.getElementById("quotaDetails");
+      while (quotaDetails.firstChild) {
+        quotaDetails.firstChild.remove();
+      }
 
-      var percentage = (maxKB != 0) ? Math.round(usedKB / maxKB * 100) : 0;
+      let usageLabelText = quotaDetails.getAttribute("data-usage-label");
+      let statusLabelText = quotaDetails.getAttribute("data-status-label");
+      let bundle = document.getElementById("bundle_messenger");
+      let messenger = Components.classes["@mozilla.org/messenger;1"]
+                                .createInstance(Components.interfaces.nsIMessenger);
 
-      var quotaPercentageBar = document.getElementById("quotaPercentageBar");
-      if (quotaPercentageBar)
-        quotaPercentageBar.setAttribute("value", percentage);
+      for (let quota of folderQuota) {
+        let groupbox = document.createElement("groupbox");
 
-      var bundle = document.getElementById("bundle_messenger");
-      if(bundle)
-      {
-        var usedFreeCaption = bundle.getFormattedString("quotaUsedFree", [usedKB, maxKB], 2);
-        var quotaCaption = document.getElementById("quotaUsedFree");
-        if(quotaCaption)
-          quotaCaption.setAttribute("value", usedFreeCaption);
+        let caption = document.createElement("caption");
+        caption.setAttribute("label", quota.name);
+        groupbox.appendChild(caption);
 
-        var percentUsedCaption = bundle.getFormattedString("quotaPercentUsed", [percentage], 1);
-        var percentUsed = document.getElementById("quotaPercentUsed");
-        if(percentUsed)
-          percentUsed.setAttribute("value", percentUsedCaption);
+        let grid = document.createElement("grid");
+        let columns = document.createElement("columns");
+        columns.appendChild(document.createElement("column"));
+        let flexCol = document.createElement("column");
+        flexCol.setAttribute("flex", "1");
+        columns.appendChild(flexCol);
+        grid.appendChild(columns);
+
+        let rows = document.createElement("rows");
+
+        let usageRow = document.createElement("row");
+        let usageLabel = document.createElement("label");
+        usageLabel.setAttribute("value", usageLabelText);
+        usageRow.appendChild(usageLabel);
+
+        let details = document.createElement("description");
+        let usage = quota.usage;
+        let limit = quota.limit;
+        if (/STORAGE/i.test(quota.name)) {
+          usage = messenger.formatFileSize(quota.usage * 1024);
+          limit = messenger.formatFileSize(quota.limit * 1024);
+        }
+        details.setAttribute("value", bundle.getFormattedString("quotaUsedFree2", [usage, limit]));
+        usageRow.appendChild(details);
+        rows.appendChild(usageRow);
+
+        let percent = quota.limit ? Math.round((100 * quota.usage) / quota.limit) : 0;
+
+        let statusRow = document.createElement("row");
+        statusRow.setAttribute("align", "center");
+        let statusLabel = document.createElement("label");
+        statusLabel.setAttribute("value", statusLabelText);
+        statusRow.appendChild(statusLabel);
+
+        let barRow = document.createElement("hbox");
+        barRow.setAttribute("align", "center");
+
+        let progress = document.createElement("progressmeter");
+        progress.setAttribute("mode", "determined");
+        progress.setAttribute("value", percent + "%");
+        progress.setAttribute("flex", "1");
+        barRow.appendChild(progress);
+
+        let percentLabel = document.createElement("label");
+        percentLabel.setAttribute("value", bundle.getFormattedString("quotaPercentUsed", [percent]));
+        barRow.appendChild(percentLabel);
+
+        statusRow.appendChild(barRow);
+        rows.appendChild(statusRow);
+
+        grid.appendChild(rows);
+        groupbox.appendChild(grid);
+        quotaDetails.appendChild(groupbox);
       }
     }
 
