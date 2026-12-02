@@ -185,30 +185,11 @@
 
     <vbox id="QuotaPanel" valign="top">
       <label id="folderQuotaStatus" flex="1"/>
-
-      <grid id="folderQuotaData" hidden="true" flex="1">
-        <columns>
-          <column/>
-          <column flex="1"/>
-        </columns>
-        <rows>
-          <row align="center">
-            <label value="&folderQuotaRoot.label;" control="quotaRoot"/>
-            <textbox id="quotaRoot" readonly="true"/>
-          </row>
-          <row>
-            <label value="&folderQuotaUsage.label;"/>
-            <description id="quotaUsedFree"/>
-          </row>
-          <row align="center">
-            <label value="&folderQuotaStatus.label;"/>
-            <hbox align="center">
-              <progressmeter id="quotaPercentageBar" mode="determined" value="0%"/>
-              <label id="quotaPercentUsed"/>
-            </hbox>
-          </row>
-        </rows>
-      </grid>
+      <vbox id="folderQuotaData" hidden="true" flex="1" style="overflow: auto;">
+        <vbox id="quotaDetails"
+              data-usage-label="&folderQuotaUsage.label;"
+              data-status-label="&folderQuotaStatus.label;"/>
+      </vbox>
      </vbox>
   </tabpanels>
 </tabbox>
