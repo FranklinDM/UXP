@@ -281,12 +281,13 @@ int wmain(int argc, wchar_t** argv) {
   wstring cmd = quoteArg(compiler);
   wstring objFile;
   wstring sourceFile;
-  cmd += L" -showIncludes";
 
   for (int i = 2; i < argc; i++) {
     cmd += L" ";
     cmd += quoteArg(argv[i]);
   }
+
+  cmd += L" -showIncludes";
 
   vector<wchar_t> cmdLine(cmd.begin(), cmd.end());
   cmdLine.push_back(L'\0');
