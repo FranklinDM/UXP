@@ -4404,19 +4404,14 @@ pref("network.tcp.keepalive.probe_count", 4);
 #endif
 
 // Whether to disable acceleration for all widgets.
-#if defined(XP_UNIX) && !defined(XP_MACOSX)
-// On Linux this is disabled by default for known issues with "free" drivers
-pref("layers.acceleration.enabled", false);
-#else
 pref("layers.acceleration.enabled", true);
-#endif
 // Whether to force acceleration on, ignoring blacklists.
 // This requires layers.acceleration.enabled to be set to true
 pref("layers.acceleration.force", false);
 
 // Preferred X11 GL context provider. "auto" prefers EGL and falls back to GLX,
 // "egl" forces EGL, and "glx" forces the legacy GLX path. Restart required.
-pref("gfx.x11.gl-provider", "glx");
+pref("gfx.x11.gl-provider", "auto");
 
 // Preference that when switched at runtime will run a series of benchmarks
 // and output the result to stderr.
@@ -4461,11 +4456,13 @@ pref("layers.tiles.adjust", true);
 // 0  -> full-tilt mode: Recomposite even if not transaction occured.
 pref("layers.offmainthreadcomposition.frame-rate", -1);
 
-#ifdef XP_MACOSX
+#if defined(XP_MACOSX) || defined(MOZ_X11)
 pref("layers.enable-tiles", true);
+#ifdef XP_MACOSX
 pref("layers.tile-width", 512);
 pref("layers.tile-height", 512);
 pref("layers.tiles.edge-padding", false);
+#endif
 #endif
 
 // Whether to animate simple opacity and transforms on the compositor
