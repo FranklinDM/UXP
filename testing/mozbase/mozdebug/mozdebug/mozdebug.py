@@ -5,9 +5,9 @@
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
 import os
+import shutil
 import mozinfo
 from collections import namedtuple
-from distutils.spawn import find_executable
 from subprocess import check_output
 
 __all__ = ['get_debugger_info',
@@ -118,7 +118,7 @@ def get_debugger_path(debugger):
             # Just default to find_executable instead.
             pass
 
-    return find_executable(debugger)
+    return shutil.which(debugger)
 
 
 def get_debugger_info(debugger, debuggerArgs=None, debuggerInteractive=False):

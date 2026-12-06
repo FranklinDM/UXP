@@ -8,10 +8,10 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import urllib.request, urllib.error, urllib.parse
 import zipfile
-from distutils import spawn
 from .symFileManager import SymFileManager
 from .symbolicationRequest import SymbolicationRequest
 from .symLogging import LogMessage
@@ -86,7 +86,7 @@ class OSXSymbolDumper:
 class LinuxSymbolDumper:
 
     def __init__(self):
-        self.nm = spawn.find_executable("nm")
+        self.nm = shutil.which("nm")
         if not self.nm:
             raise SymbolError(
                 "Could not find nm, necessary for symbol dumping")

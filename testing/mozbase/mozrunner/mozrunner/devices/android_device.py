@@ -14,7 +14,6 @@ import telnetlib
 import time
 import urllib.parse
 import urllib.request, urllib.error, urllib.parse
-from distutils.spawn import find_executable
 
 from mozdevice import DeviceManagerADB, DMError
 from mozprocess import ProcessHandler
@@ -631,7 +630,7 @@ def _find_sdk_exe(substs, exe, tools):
 
     if not found:
         # Is exe on PATH?
-        exe_path = find_executable(exe)
+        exe_path = shutil.which(exe)
         if exe_path:
             found = True
         else:

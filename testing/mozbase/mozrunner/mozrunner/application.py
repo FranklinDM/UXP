@@ -3,10 +3,10 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 
 from abc import ABCMeta, abstractmethod
-from distutils.spawn import find_executable
 import glob
 import os
 import posixpath
+import shutil
 
 from mozdevice import DeviceManagerADB, DMError, DroidADB
 from mozprofile import (
@@ -48,7 +48,7 @@ class RemoteContext(object, metaclass=ABCMeta):
     @property
     def bindir(self):
         if self._bindir is None:
-            paths = [find_executable('emulator')]
+            paths = [shutil.which('emulator')]
             paths = [p for p in paths if p is not None if os.path.isfile(p)]
             if not paths:
                 self._bindir = ''
@@ -89,7 +89,7 @@ class RemoteContext(object, metaclass=ABCMeta):
             paths.insert(0, os.path.abspath(self.bindir))
             os.environ['PATH'] = os.pathsep.join(paths)
 
-        return find_executable(binary)
+        return shutil.which(binary)
 
     @abstractmethod
     def stop_application(self):
