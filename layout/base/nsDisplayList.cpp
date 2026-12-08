@@ -4958,6 +4958,7 @@ nsDisplayBackdropFilter::BuildLayer(nsDisplayListBuilder* aBuilder,
 {
   ContainerLayerParameters newContainerParameters = aContainerParameters;
   newContainerParameters.mDisableSubpixelAntialiasingInDescendants = true;
+  newContainerParameters.mLayerContentsVisibleRect = nullptr;
 
   RefPtr<Layer> container = aManager->GetLayerBuilder()->
     BuildContainerLayerFor(aBuilder, aManager, mFrame, this, &mList,
