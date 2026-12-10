@@ -28,6 +28,7 @@
 #include "mozilla/gfx/2D.h"
 
 #if MOZ_WIDGET_GTK != 2
+#include <cmath>
 #include <cairo-gobject.h>
 #include "WidgetStyleCache.h"
 #include "prenv.h"
@@ -166,6 +167,102 @@ GetUnicoBorderGradientColors(GtkStyleContext* aContext,
     return result;
 }
 
+// Relative luminance as defined in WCAG 2.0:
+// https://www.w3.org/TR/WCAG20/#relativeluminancedef
+static double
+GetLuminance(const GdkRGBA& aColor)
+{
+    const double channels[3] = { aColor.red, aColor.green, aColor.blue };
+    const double weights[3] = { 0.2126, 0.7152, 0.0722 };
+    double luminance = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        double c = channels[i];
+        if (c <= 0.03928) {
+            c /= 12.92;
+        } else {
+            c = std::pow((c + 0.055) / 1.055, 2.4);
+        }
+        luminance += weights[i] * c;
+    }
+    return luminance;
+}
+
+static uint32_t
+SampleSurfacePixel(const unsigned char* aData, int aStride, int aX, int aY)
+{
+    const uint32_t* row =
+        reinterpret_cast<const uint32_t*>(aData + aY * aStride);
+    return row[aX];
+}
+
+static GdkRGBA
+PixelToGdkRGBA(uint32_t aPx)
+{
+    GdkRGBA c;
+    c.red = ((aPx >> 16) & 0xFF) / 255.0;
+    c.green = ((aPx >> 8) & 0xFF) / 255.0;
+    c.blue = (aPx & 0xFF) / 255.0;
+    c.alpha = 1.0;
+    return c;
+}
+
+// Render a small GtkButton to sample its top and bottom bevel pixels for
+// themes that draw 3D borders using box-shadow or border-image rather than
+// distinct CSS border colors.
+static bool
+GetButtonBevelColors(GdkRGBA* aLightColor, GdkRGBA* aDarkColor)
+{
+    const int size = 16;
+    cairo_surface_t* surface =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, size, size);
+    if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surface);
+        return false;
+    }
+
+    cairo_t* cr = cairo_create(surface);
+    GtkStyleContext* windowStyle = ClaimStyleContext(MOZ_GTK_WINDOW);
+    gtk_render_background(windowStyle, cr, 0, 0, size, size);
+    ReleaseStyleContext(windowStyle);
+
+    GtkStyleContext* buttonStyle = ClaimStyleContext(MOZ_GTK_BUTTON);
+    gtk_render_background(buttonStyle, cr, 0, 0, size, size);
+    gtk_render_frame(buttonStyle, cr, 0, 0, size, size);
+    ReleaseStyleContext(buttonStyle);
+
+    cairo_destroy(cr);
+    cairo_surface_flush(surface);
+
+    const unsigned char* data = cairo_image_surface_get_data(surface);
+    int stride = cairo_image_surface_get_stride(surface);
+    int x = size / 2;
+
+    // Check the outer border first. If symmetric, check the 1px inner bevel.
+    uint32_t topPx = SampleSurfacePixel(data, stride, x, 0);
+    uint32_t bottomPx = SampleSurfacePixel(data, stride, x, size - 1);
+    if (topPx == bottomPx) {
+        topPx = SampleSurfacePixel(data, stride, x, 1);
+        bottomPx = SampleSurfacePixel(data, stride, x, size - 2);
+    }
+
+    cairo_surface_destroy(surface);
+
+    if (topPx == bottomPx) {
+        return false;
+    }
+
+    GdkRGBA topColor = PixelToGdkRGBA(topPx);
+    GdkRGBA bottomColor = PixelToGdkRGBA(bottomPx);
+    if (GetLuminance(topColor) >= GetLuminance(bottomColor)) {
+        *aLightColor = topColor;
+        *aDarkColor = bottomColor;
+    } else {
+        *aLightColor = bottomColor;
+        *aDarkColor = topColor;
+    }
+    return true;
+}
+
 // Sets |aLightColor| and |aDarkColor| to colors from |aContext|.  Returns
 // true if |aContext| uses these colors to render a visible border.
 // If returning false, then the colors returned are a fallback from the
@@ -198,11 +295,40 @@ GetBorderColors(GtkStyleContext* aContext,
     // The initial value for the border-color is the foreground color, and so
     // this will usually return a color distinct from the background even if
     // there is no visible border detected.
-    gtk_style_context_get_border_color(aContext, state, aDarkColor);
-    // TODO GTK3 - update aLightColor
-    // for GTK_BORDER_STYLE_INSET/OUTSET/GROVE/RIDGE border styles.
-    // https://bugzilla.mozilla.org/show_bug.cgi?id=978172#c25
-    *aLightColor = *aDarkColor;
+    GdkRGBA* topColor = nullptr;
+    GdkRGBA* bottomColor = nullptr;
+    gtk_style_context_get(aContext,
+                          state,
+                          "border-top-color",
+                          &topColor,
+                          "border-bottom-color",
+                          &bottomColor,
+                          nullptr);
+    // Use distinct top/bottom border colors if the theme defines them.
+    if (topColor && bottomColor && !gdk_rgba_equal(topColor, bottomColor)) {
+        if (GetLuminance(*topColor) >= GetLuminance(*bottomColor)) {
+            *aLightColor = *topColor;
+            *aDarkColor = *bottomColor;
+        } else {
+            *aLightColor = *bottomColor;
+            *aDarkColor = *topColor;
+        }
+    // Otherwise, try sampling button bevels before falling back to a solid color.
+    } else if (!GetButtonBevelColors(aLightColor, aDarkColor)) {
+        if (topColor) {
+            *aDarkColor = *topColor;
+        } else {
+            gtk_style_context_get_border_color(aContext, state, aDarkColor);
+        }
+        *aLightColor = *aDarkColor;
+    }
+    // Release the color pointers.
+    if (topColor) {
+        gdk_rgba_free(topColor);
+    }
+    if (bottomColor) {
+        gdk_rgba_free(bottomColor);
+    }
     return visible;
 }
 
