@@ -7,6 +7,7 @@ backends = {
     'FasterMake': 'mozbuild.backend.fastermake',
     'RecursiveMake': 'mozbuild.backend.recursivemake',
     'VisualStudio': 'mozbuild.backend.visualstudio',
+    'VisualStudioCode': 'mozbuild.backend.vscode',
 }
 
 
