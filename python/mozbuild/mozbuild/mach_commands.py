@@ -1131,23 +1131,8 @@ class Package(MachCommandBase):
         description='Package the built product for distribution as an archive.')
     @CommandArgument('-v', '--verbose', action='store_true',
         help='Verbose output for what commands the packaging process is running.')
-    def package(self, verbose=False):
-        ret = self._run_make(directory=".", target='package',
-                             silent=not verbose, ensure_exit_code=False)
-        if ret == 0:
-            self.notify('Packaging complete')
-        return ret
-
-@CommandProvider
-class Mozpackage(MachCommandBase):
-    """Package the built product for distribution."""
-
-    @Command('mozpackage', category='post-build',
-        description='Package the built product for distribution as an archive. (mozilla orginal routine)')
-    @CommandArgument('-v', '--verbose', action='store_true',
-        help='Verbose output for what commands the packaging process is running.')
     @CommandArgument('--format', dest='pkg_format', type=str.upper,
-        choices=('TAR', 'TGZ', 'BZ2', 'ZIP', 'SFX7Z', 'RPM', 'APK', 'DMG'),
+        choices=('TAR', 'TGZ', 'BZ2', 'TXZ', 'ZIP', '7Z', 'SFX7Z', 'RPM', 'APK', 'DMG'),
         default=None,
         help='Archive format to package as.')
     @CommandArgument('--packager-format', dest='packager_format',
@@ -1156,9 +1141,9 @@ class Mozpackage(MachCommandBase):
     @CommandArgument('--no-startupcache', dest='no_startupcache',
         action='store_true',
         help='Skip precompiling the startup cache.')
-    def mozpackage(self, verbose=False, pkg_format=None, packager_format=None,
-                   no_startupcache=False):
-        targets = ['mozpackage']
+    def package(self, verbose=False, pkg_format=None, packager_format=None,
+                no_startupcache=False):
+        targets = ['package']
         if pkg_format:
             targets.append(f'MOZ_PKG_FORMAT={pkg_format.upper()}')
         if packager_format:

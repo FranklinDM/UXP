@@ -7,10 +7,10 @@ ifeq (cocoa,$(MOZ_WIDGET_TOOLKIT))
 MOZ_PKG_FORMAT  = DMG
 else
 ifeq (,$(filter-out WINNT, $(OS_ARCH)))
-MOZ_PKG_FORMAT  = ZIP
+MOZ_PKG_FORMAT  = 7Z
 else
-ifeq (,$(filter-out SunOS, $(OS_ARCH)))
-   MOZ_PKG_FORMAT  = BZ2
+ifeq (,$(filter-out SunOS Linux GNU FreeBSD, $(OS_ARCH)))
+   MOZ_PKG_FORMAT  = TXZ
 else
    ifeq (,$(filter-out gtk2 gtk3 qt, $(MOZ_WIDGET_TOOLKIT)))
       MOZ_PKG_FORMAT  = BZ2
@@ -114,6 +114,23 @@ ifeq ($(MOZ_PKG_FORMAT),BZ2)
   endif
   INNER_UNMAKE_PACKAGE	= bunzip2 -c $(UNPACKAGE) | $(UNPACK_TAR)
   MAKE_SDK = $(CREATE_FINAL_TAR) - $(MOZ_APP_NAME)-sdk | bzip2 -vf > '$(SDK)'
+endif
+
+ifeq ($(MOZ_PKG_FORMAT),TXZ)
+  PKG_SUFFIX	= .tar.xz
+  ifeq (cocoa,$(MOZ_WIDGET_TOOLKIT))
+    INNER_MAKE_PACKAGE 	= XZ_OPT=-9e $(CREATE_FINAL_TAR) -J - -C $(STAGEPATH)$(MOZ_PKG_DIR) $(_APPNAME) > $(PACKAGE)
+  else
+    INNER_MAKE_PACKAGE 	= XZ_OPT=-9e $(TAR) cfJv $(PACKAGE) $(MOZ_PKG_DIR)
+  endif
+  INNER_UNMAKE_PACKAGE	= xz -dc $(UNPACKAGE) | $(UNPACK_TAR)
+  MAKE_SDK = XZ_OPT=-9e $(CREATE_FINAL_TAR) - $(MOZ_APP_NAME)-sdk | xz -9e > '$(SDK)'
+endif
+
+ifeq ($(MOZ_PKG_FORMAT),7Z)
+  PKG_SUFFIX	= .7z
+  INNER_MAKE_PACKAGE	= $(CYGWIN_WRAPPER) 7z a -t7z -m0=lzma2 -mx=9 -aoa -bb3 $(PACKAGE) $(MOZ_PKG_DIR)
+  INNER_UNMAKE_PACKAGE	= $(CYGWIN_WRAPPER) 7z x $(UNPACKAGE)
 endif
 
 ifeq ($(MOZ_PKG_FORMAT),ZIP)
