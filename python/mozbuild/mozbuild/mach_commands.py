@@ -1187,8 +1187,25 @@ class Install(MachCommandBase):
         description='Install the package on the machine, or on a device.')
     @CommandArgument('--verbose', '-v', action='store_true',
         help='Print verbose output.')
-    def install(self, verbose=False):
-        ret = self._run_make(directory=".", target='install', ensure_exit_code=False)
+    @CommandArgument('--packager-format', dest='packager_format',
+        choices=('omni', 'jar', 'flat'), default=None,
+        help='How to bundle resources inside the package (omni, jar, or flat/unpacked).')
+    @CommandArgument('--no-startupcache', dest='no_startupcache',
+        action='store_true',
+        help='Skip precompiling the startup cache.')
+    @CommandArgument('--prefix', dest='prefix', default=None,
+        help='Install prefix directory. The default is /usr/local.')
+    def install(self, verbose=False, packager_format=None, no_startupcache=False,
+                prefix=None):
+        targets = ['install']
+        if packager_format:
+            targets.append(f'MOZ_PACKAGER_FORMAT={packager_format}')
+        if no_startupcache:
+            targets.append('MOZ_DISABLE_PRECOMPILED_STARTUPCACHE=1')
+        if prefix:
+            targets.append(f'prefix={prefix}')
+        ret = self._run_make(directory=".", target=targets,
+                             silent=not verbose, ensure_exit_code=False)
         if ret == 0:
             self.notify('Install complete')
         return ret
