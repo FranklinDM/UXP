@@ -1146,8 +1146,26 @@ class Mozpackage(MachCommandBase):
         description='Package the built product for distribution as an archive. (mozilla orginal routine)')
     @CommandArgument('-v', '--verbose', action='store_true',
         help='Verbose output for what commands the packaging process is running.')
-    def mozpackage(self, verbose=False):
-        ret = self._run_make(directory=".", target='mozpackage',
+    @CommandArgument('--format', dest='pkg_format', type=str.upper,
+        choices=('TAR', 'TGZ', 'BZ2', 'ZIP', 'SFX7Z', 'RPM', 'APK', 'DMG'),
+        default=None,
+        help='Archive format to package as.')
+    @CommandArgument('--packager-format', dest='packager_format',
+        choices=('omni', 'jar', 'flat'), default=None,
+        help='How to bundle resources inside the package (omni, jar, or flat/unpacked).')
+    @CommandArgument('--no-startupcache', dest='no_startupcache',
+        action='store_true',
+        help='Skip precompiling the startup cache.')
+    def mozpackage(self, verbose=False, pkg_format=None, packager_format=None,
+                   no_startupcache=False):
+        targets = ['mozpackage']
+        if pkg_format:
+            targets.append(f'MOZ_PKG_FORMAT={pkg_format.upper()}')
+        if packager_format:
+            targets.append(f'MOZ_PACKAGER_FORMAT={packager_format}')
+        if no_startupcache:
+            targets.append('MOZ_DISABLE_PRECOMPILED_STARTUPCACHE=1')
+        ret = self._run_make(directory=".", target=targets,
                              silent=not verbose, ensure_exit_code=False)
         if ret == 0:
             self.notify('Packaging complete')
