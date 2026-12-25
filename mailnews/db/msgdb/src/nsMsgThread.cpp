@@ -17,23 +17,23 @@ nsMsgThread::nsMsgThread()
   MOZ_COUNT_CTOR(nsMsgThread);
   Init();
 }
-nsMsgThread::nsMsgThread(nsMsgDatabase *db, nsIMdbTable *table)
+nsMsgThread::nsMsgThread(nsMsgDatabase *db, SummaryList *table)
 {
   MOZ_COUNT_CTOR(nsMsgThread);
   Init();
-  m_mdbTable = table;
-  m_mdbDB = db;
-  if (db)
+  m_entries = table;
+  m_summary = db;
+  if (db) {
     db->m_threads.AppendElement(this);
-  else
+  } else {
     NS_ERROR("no db for thread");
-#ifdef DEBUG_David_Bienvenu
-  if (m_mdbDB->m_threads.Length() > 5)
-    printf("more than five outstanding threads\n");
-#endif
-  if (table && db)
-  {
-    table->GetMetaRow(db->GetEnv(), nullptr, nullptr, getter_AddRefs(m_metaRow));
+  }
+  if (table && db) {
+    m_meta = table->GetMeta();
+    if (!m_meta) {
+      m_meta = new SummaryEntry(0);
+      table->SetMeta(m_meta);
+    }
     InitCachedValues();
   }
 }
@@ -52,9 +52,9 @@ void nsMsgThread::Init()
 nsMsgThread::~nsMsgThread()
 {
   MOZ_COUNT_DTOR(nsMsgThread);
-  if (m_mdbDB)
+  if (m_summary)
   {
-    mozilla::DebugOnly<bool> found = m_mdbDB->m_threads.RemoveElement(this);
+    mozilla::DebugOnly<bool> found = m_summary->m_threads.RemoveElement(this);
     NS_ASSERTION(found, "removing thread not in threads array");
   }
   else // This can happen if db is forced closed
@@ -64,38 +64,32 @@ nsMsgThread::~nsMsgThread()
 
 void nsMsgThread::Clear()
 {
-  m_mdbTable = nullptr;
-  m_metaRow = nullptr;
-  m_mdbDB = nullptr;
+  m_entries = nullptr;
+  m_meta = nullptr;
+  m_summary = nullptr;
 }
 
 nsresult nsMsgThread::InitCachedValues()
 {
-  nsresult err = NS_OK;
+  NS_ENSURE_TRUE(m_summary && m_meta, NS_ERROR_INVALID_POINTER);
 
-  NS_ENSURE_TRUE(m_mdbDB && m_metaRow, NS_ERROR_INVALID_POINTER);
-
-  if (!m_cachedValuesInitialized)
-  {
-    err = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadFlagsColumnToken, &m_flags);
-    err = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadChildrenColumnToken, &m_numChildren);
-    err = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadIdColumnToken, &m_threadKey, nsMsgKey_None);
-    err = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadUnreadChildrenColumnToken, &m_numUnreadChildren);
-    err = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadRootKeyColumnToken, &m_threadRootKey, nsMsgKey_None);
-    err = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadNewestMsgDateColumnToken, &m_newestMsgDate, 0);
-    // fix num children if it's wrong. this doesn't work - some DB's have a bogus thread table
-    // that is full of bogus headers - don't know why.
-    uint32_t rowCount = 0;
-    m_mdbTable->GetCount(m_mdbDB->GetEnv(), &rowCount);
-    //    NS_ASSERTION(m_numChildren <= rowCount, "num children wrong - fixing");
-    if (m_numChildren > rowCount)
+  if (!m_cachedValuesInitialized) {
+    m_meta->Props().GetUInt32("flags", &m_flags, 0);
+    m_meta->Props().GetUInt32("children", &m_numChildren, 0);
+    m_meta->Props().GetUInt32("threadId", &m_threadKey, nsMsgKey_None);
+    m_meta->Props().GetUInt32("numUnreadChildren", &m_numUnreadChildren, 0);
+    m_meta->Props().GetUInt32("threadRoot", &m_threadRootKey, nsMsgKey_None);
+    m_meta->Props().GetUInt32("threadNewestMsgDate", &m_newestMsgDate, 0);
+    uint32_t rowCount = m_entries ? m_entries->GetCount() : 0;
+    if (m_numChildren > rowCount) {
       ChangeChildCount((int32_t) rowCount - (int32_t) m_numChildren);
-    if ((int32_t) m_numUnreadChildren < 0)
+    }
+    if ((int32_t) m_numUnreadChildren < 0) {
       ChangeUnreadChildCount(- (int32_t) m_numUnreadChildren);
-    if (NS_SUCCEEDED(err))
-      m_cachedValuesInitialized = true;
+    }
+    m_cachedValuesInitialized = true;
   }
-  return err;
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::SetThreadKey(nsMsgKey threadKey)
@@ -103,17 +97,15 @@ NS_IMETHODIMP nsMsgThread::SetThreadKey(nsMsgKey threadKey)
   NS_ASSERTION(m_threadKey == nsMsgKey_None || m_threadKey == threadKey,
                "shouldn't be changing thread key");
   m_threadKey = threadKey;
-  // by definition, the initial thread key is also the thread root key.
   SetThreadRootKey(threadKey);
-  // gotta set column in meta row here.
-  return m_mdbDB->UInt32ToRowCellColumn(
-                    m_metaRow, m_mdbDB->m_threadIdColumnToken, threadKey);
+  m_meta->Props().SetUInt32("threadId", threadKey);
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::GetThreadKey(nsMsgKey *result)
 {
   NS_ENSURE_ARG_POINTER(result);
-  nsresult res = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadIdColumnToken, &m_threadKey);
+  nsresult res = m_meta->Props().GetUInt32("threadId", &m_threadKey, nsMsgKey_None);
   *result = m_threadKey;
   return res;
 }
@@ -121,7 +113,7 @@ NS_IMETHODIMP nsMsgThread::GetThreadKey(nsMsgKey *result)
 NS_IMETHODIMP nsMsgThread::GetFlags(uint32_t *result)
 {
   NS_ENSURE_ARG_POINTER(result);
-  nsresult res = m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadFlagsColumnToken, &m_flags);
+  nsresult res = m_meta->Props().GetUInt32("flags", &m_flags, 0);
   *result = m_flags;
   return res;
 }
@@ -129,23 +121,22 @@ NS_IMETHODIMP nsMsgThread::GetFlags(uint32_t *result)
 NS_IMETHODIMP nsMsgThread::SetFlags(uint32_t flags)
 {
   m_flags = flags;
-  return m_mdbDB->UInt32ToRowCellColumn(
-                    m_metaRow, m_mdbDB->m_threadFlagsColumnToken, m_flags);
+  m_meta->Props().SetUInt32("flags", m_flags);
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::SetSubject(const nsACString& aSubject)
 {
-  return m_mdbDB->CharPtrToRowCellColumn(m_metaRow, m_mdbDB->m_threadSubjectColumnToken, nsCString(aSubject).get());
+  m_meta->Props().SetString("subject", aSubject);
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::GetSubject(nsACString& aSubject)
 {
-  nsCString subjectStr;
-  nsresult rv = m_mdbDB->RowCellColumnToCharPtr(m_metaRow, m_mdbDB->m_threadSubjectColumnToken, 
-                                                getter_Copies(subjectStr));
-
-  aSubject.Assign(subjectStr);
-  return rv;
+  if (NS_FAILED(m_meta->Props().GetString("subject", aSubject))) {
+    aSubject.Truncate();
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::GetNumChildren(uint32_t *result)
@@ -166,7 +157,6 @@ NS_IMETHODIMP nsMsgThread::GetNumUnreadChildren (uint32_t *result)
 nsresult nsMsgThread::RerootThread(nsIMsgDBHdr *newParentOfOldRoot, nsIMsgDBHdr *oldRoot, nsIDBChangeAnnouncer *announcer)
 {
   nsresult rv = NS_OK;
-  mdb_pos outPos;
   nsMsgKey newHdrAncestor;
   nsCOMPtr <nsIMsgDBHdr> ancestorHdr = newParentOfOldRoot;
   nsMsgKey newRoot;
@@ -181,20 +171,20 @@ nsresult nsMsgThread::RerootThread(nsIMsgDBHdr *newParentOfOldRoot, nsIMsgDBHdr 
     if (newHdrAncestor != nsMsgKey_None && newHdrAncestor != m_threadRootKey && newHdrAncestor != newRoot)
     {
       newRoot = newHdrAncestor;
-      rv = m_mdbDB->GetMsgHdrForKey(newRoot, getter_AddRefs(ancestorHdr));
+      rv = m_summary->GetMsgHdrForKey(newRoot, getter_AddRefs(ancestorHdr));
     }
   }
   while (NS_SUCCEEDED(rv) && ancestorHdr && newHdrAncestor != nsMsgKey_None && newHdrAncestor != m_threadRootKey
     && newHdrAncestor != newRoot);
   SetThreadRootKey(newRoot);
   ReparentNonReferenceChildrenOf(oldRoot, newRoot, announcer);
-  if (ancestorHdr)
-  {
+  if (ancestorHdr) {
     nsIMsgDBHdr *msgHdr = ancestorHdr;
-    nsMsgHdr* rootMsgHdr = static_cast<nsMsgHdr*>(msgHdr);          // closed system, cast ok
-    nsIMdbRow *newRootHdrRow = rootMsgHdr->GetMDBRow();
-    // move the  root hdr to pos 0.
-    m_mdbTable->MoveRow(m_mdbDB->GetEnv(), newRootHdrRow, -1, 0, &outPos);
+    nsMsgHdr* rootMsgHdr = static_cast<nsMsgHdr*>(msgHdr);
+    SummaryEntry *newRootHdrRow = rootMsgHdr->GetEntry();
+    if (m_entries && newRootHdrRow) {
+      m_entries->Move(newRootHdrRow, 0);
+    }
     ancestorHdr->SetThreadParent(nsMsgKey_None);
   }
   return rv;
@@ -210,7 +200,7 @@ NS_IMETHODIMP nsMsgThread::AddChild(nsIMsgDBHdr *child, nsIMsgDBHdr *inReplyTo, 
   nsMsgKey newHdrKey = 0;
   bool parentKeyNeedsSetting = true;
 
-  nsIMdbRow *hdrRow = hdr->GetMDBRow();
+  SummaryEntry *hdrRow = hdr->GetEntry();
   NS_ENSURE_STATE(hdrRow);
   hdr->GetRawFlags(&newHdrFlags);
   hdr->GetMessageKey(&newHdrKey);
@@ -241,12 +231,12 @@ NS_IMETHODIMP nsMsgThread::AddChild(nsIMsgDBHdr *child, nsIMsgDBHdr *inReplyTo, 
   if (numChildren == 0)
     SetThreadRootKey(newHdrKey);
 
-  if (m_mdbTable)
-  {
-    m_mdbTable->AddRow(m_mdbDB->GetEnv(), hdrRow);
+  if (m_entries) {
+    m_entries->Add(hdrRow);
     ChangeChildCount(1);
-    if (! (newHdrFlags & nsMsgMessageFlags::Read))
+    if (!(newHdrFlags & nsMsgMessageFlags::Read)) {
       ChangeUnreadChildCount(1);
+    }
   }
   if (inReplyTo)
   {
@@ -286,23 +276,23 @@ NS_IMETHODIMP nsMsgThread::AddChild(nsIMsgDBHdr *child, nsIMsgDBHdr *inReplyTo, 
         if (hdr->IsParentOf(curHdr))
         {
           nsMsgKey oldThreadParent;
-          mdb_pos outPos;
           // move this hdr before the current header.
-          if (!hdrMoved)
-          {
-            m_mdbTable->MoveRow(m_mdbDB->GetEnv(), hdrRow, -1, childIndex, &outPos);
+          if (!hdrMoved) {
+            if (m_entries) {
+              m_entries->Move(hdrRow, childIndex);
+            }
             hdrMoved = true;
             curHdr->GetThreadParent(&oldThreadParent);
             curHdr->GetMessageKey(&msgKey);
             nsCOMPtr <nsIMsgDBHdr> curParent;
-            m_mdbDB->GetMsgHdrForKey(oldThreadParent, getter_AddRefs(curParent));
-            if (curParent && hdr->IsAncestorOf(curParent))
-            {
+            m_summary->GetMsgHdrForKey(oldThreadParent, getter_AddRefs(curParent));
+            if (curParent && hdr->IsAncestorOf(curParent)) {
               nsMsgKey curParentKey;
               curParent->GetMessageKey(&curParentKey);
-              if (curParentKey == m_threadRootKey)
-              {
-                m_mdbTable->MoveRow(m_mdbDB->GetEnv(), hdrRow, -1, 0, &outPos);
+              if (curParentKey == m_threadRootKey) {
+                if (m_entries) {
+                  m_entries->Move(hdrRow, 0);
+                }
                 RerootThread(child, curParent, announcer);
                 parentKeyNeedsSetting = false;
               }
@@ -354,8 +344,9 @@ NS_IMETHODIMP nsMsgThread::AddChild(nsIMsgDBHdr *child, nsIMsgDBHdr *inReplyTo, 
       if (newHdrDate < topLevelHdrDate)
       {
         RerootThread(child, topLevelHdr, announcer);
-        mdb_pos outPos;
-        m_mdbTable->MoveRow(m_mdbDB->GetEnv(), hdrRow, -1, 0, &outPos);
+        if (m_entries) {
+          m_entries->Move(hdrRow, 0);
+        }
         hdrMoved = true;
         topLevelHdr->SetThreadParent(newHdrKey);
         parentKeyNeedsSetting = false;
@@ -376,24 +367,24 @@ NS_IMETHODIMP nsMsgThread::AddChild(nsIMsgDBHdr *child, nsIMsgDBHdr *inReplyTo, 
     child->SetThreadParent(m_threadRootKey);
 
   // Move child to keep thread sorted in ascending date order
-  if (!hdrMoved && moveIndex > 0)
-  {
-    mdb_pos outPos;
-    m_mdbTable->MoveRow(m_mdbDB->GetEnv(), hdrRow, -1, moveIndex, &outPos);
+  if (!hdrMoved && moveIndex > 0) {
+    if (m_entries) {
+      m_entries->Move(hdrRow, moveIndex);
+    }
   }
 
   // do this after we've put the new hdr in the thread
   bool isKilled;
   child->GetIsKilled(&isKilled);
-  if ((m_flags & nsMsgMessageFlags::Ignored || isKilled) && m_mdbDB)
-    m_mdbDB->MarkHdrRead(child, true, nullptr);
+  if ((m_flags & nsMsgMessageFlags::Ignored || isKilled) && m_summary)
+    m_summary->MarkHdrRead(child, true, nullptr);
 #ifdef DEBUG_David_Bienvenu
   nsMsgKey msgHdrThreadKey;
   child->GetThreadId(&msgHdrThreadKey);
   NS_ASSERTION(msgHdrThreadKey == m_threadKey, "adding msg to thread it doesn't belong to");
 #endif
 #ifdef DEBUG_bienvenu1
-  nsMsgDatabase *msgDB = static_cast<nsMsgDatabase*>(m_mdbDB);
+  nsMsgDatabase *msgDB = static_cast<nsMsgDatabase*>(m_summary);
   msgDB->DumpThread(m_threadRootKey);
 #endif
   return rv;
@@ -435,62 +426,43 @@ nsresult nsMsgThread::ReparentNonReferenceChildrenOf(nsIMsgDBHdr *oldTopLevelHdr
 NS_IMETHODIMP nsMsgThread::GetChildKeyAt(uint32_t aIndex, nsMsgKey *aResult)
 {
   NS_ENSURE_ARG_POINTER(aResult);
-  nsresult rv;
-
-  if (aIndex >= m_numChildren)
-  {
+  if (aIndex >= m_numChildren || !m_entries) {
     *aResult = nsMsgKey_None;
     return NS_ERROR_ILLEGAL_VALUE;
   }
-  mdbOid oid;
-  rv = m_mdbTable->PosToOid( m_mdbDB->GetEnv(), aIndex, &oid);
-  NS_ENSURE_SUCCESS(rv, rv);
-
-  *aResult = oid.mOid_Id;
+  SummaryEntry* row = m_entries->GetAt(aIndex);
+  if (!row) {
+    *aResult = nsMsgKey_None;
+    return NS_ERROR_ILLEGAL_VALUE;
+  }
+  *aResult = row->GetKey();
   return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::GetChildHdrAt(uint32_t aIndex, nsIMsgDBHdr **result)
 {
-  // mork doesn't seem to handle this correctly, so deal with going off
-  // the end here.
-  if (aIndex >= m_numChildren)
+  if (aIndex >= m_numChildren || !m_entries) {
     return NS_MSG_MESSAGE_NOT_FOUND;
-  mdbOid oid;
-  nsresult rv = m_mdbTable->PosToOid( m_mdbDB->GetEnv(), aIndex, &oid);
-  NS_ENSURE_SUCCESS(rv, NS_MSG_MESSAGE_NOT_FOUND);
-  nsIMdbRow *hdrRow = nullptr;
-  rv = m_mdbTable->PosToRow(m_mdbDB->GetEnv(), aIndex, &hdrRow);
-  NS_ENSURE_TRUE(NS_SUCCEEDED(rv) && hdrRow, NS_ERROR_FAILURE);
-  // CreateMsgHdr takes ownership of the hdrRow reference.
-  rv = m_mdbDB->CreateMsgHdr(hdrRow,  oid.mOid_Id , result);
-  return (NS_SUCCEEDED(rv)) ? NS_OK : NS_MSG_MESSAGE_NOT_FOUND;
+  }
+  SummaryEntry* hdrRow = m_entries->GetAt(aIndex);
+  if (!hdrRow) {
+    return NS_MSG_MESSAGE_NOT_FOUND;
+  }
+  nsresult rv = m_summary->CreateMsgHdr(hdrRow, hdrRow->GetKey(), result);
+  return NS_SUCCEEDED(rv) ? NS_OK : NS_MSG_MESSAGE_NOT_FOUND;
 }
 
 NS_IMETHODIMP nsMsgThread::GetChild(nsMsgKey msgKey, nsIMsgDBHdr **result)
 {
-  nsresult rv;
-
-  mdb_bool hasOid;
-  mdbOid rowObjectId;
-
   NS_ENSURE_ARG_POINTER(result);
-  NS_ENSURE_TRUE(m_mdbTable, NS_ERROR_INVALID_POINTER);
+  NS_ENSURE_TRUE(m_entries, NS_ERROR_INVALID_POINTER);
 
-  *result = NULL;
-  rowObjectId.mOid_Id = msgKey;
-  rowObjectId.mOid_Scope = m_mdbDB->m_hdrRowScopeToken;
-  rv = m_mdbTable->HasOid(m_mdbDB->GetEnv(), &rowObjectId, &hasOid);
-
-  if (NS_SUCCEEDED(rv) && hasOid && m_mdbDB && m_mdbDB->m_mdbStore)
-  {
-    nsIMdbRow *hdrRow = nullptr;
-    rv = m_mdbDB->m_mdbStore->GetRow(m_mdbDB->GetEnv(), &rowObjectId,  &hdrRow);
-    NS_ENSURE_TRUE(NS_SUCCEEDED(rv) && hdrRow, NS_ERROR_FAILURE);
-    rv = m_mdbDB->CreateMsgHdr(hdrRow,  msgKey, result);
+  *result = nullptr;
+  SummaryEntry* hdrRow = m_entries->GetEntry(msgKey);
+  if (!hdrRow) {
+    return NS_MSG_MESSAGE_NOT_FOUND;
   }
-
-  return rv;
+  return m_summary->CreateMsgHdr(hdrRow, msgKey, result);
 }
 
 NS_IMETHODIMP nsMsgThread::RemoveChildAt(uint32_t aIndex)
@@ -500,27 +472,14 @@ NS_IMETHODIMP nsMsgThread::RemoveChildAt(uint32_t aIndex)
 
 nsresult nsMsgThread::RemoveChild(nsMsgKey msgKey)
 {
-  nsresult rv;
-
-  mdbOid  rowObjectId;
-  rowObjectId.mOid_Id = msgKey;
-  rowObjectId.mOid_Scope = m_mdbDB->m_hdrRowScopeToken;
-  rv = m_mdbTable->CutOid(m_mdbDB->GetEnv(), &rowObjectId);
-  // if this thread is empty, remove it from the all threads table.
-  if (m_numChildren == 0 && m_mdbDB->m_mdbAllThreadsTable)
-  {
-    mdbOid rowID;
-    rowID.mOid_Id = m_threadKey;
-    rowID.mOid_Scope = m_mdbDB->m_threadRowScopeToken;
-
-    m_mdbDB->m_mdbAllThreadsTable->CutOid(m_mdbDB->GetEnv(), &rowID);
+  if (!m_entries) {
+    return NS_ERROR_NULL_POINTER;
   }
-#if 0 // this seems to cause problems
-  if (m_numChildren == 0 && m_metaRow && m_mdbDB)
-    m_metaRow->CutAllColumns(m_mdbDB->GetEnv());
-#endif
-
-  return rv;
+  m_entries->Remove(msgKey);
+  if (m_numChildren == 0 && m_summary && m_summary->m_threadsList) {
+    m_summary->m_threadsList->Remove(m_threadKey);
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::RemoveChildHdr(nsIMsgDBHdr *child, nsIDBChangeAnnouncer *announcer)
@@ -616,7 +575,6 @@ protected:
 
   nsresult                Prefetch();
 
-  nsIMdbTableRowCursor*   mRowCursor;
   nsCOMPtr <nsIMsgDBHdr>  mResultHdr;
   nsMsgThread*            mThread;
   nsMsgKey                mThreadParentKey;
@@ -631,7 +589,7 @@ protected:
 
 nsMsgThreadEnumerator::nsMsgThreadEnumerator(nsMsgThread *thread, nsMsgKey startKey,
                                              nsMsgThreadEnumeratorFilter filter, void* closure)
-                                             : mRowCursor(nullptr), mDone(false),
+                                             : mDone(false),
                                              mFilter(filter), mClosure(closure), mFoundChildren(false)
 {
   mThreadParentKey = startKey;
@@ -963,46 +921,40 @@ NS_IMETHODIMP nsMsgThread::GetRootHdr(int32_t *resultIndex, nsIMsgDBHdr **result
 
 nsresult nsMsgThread::ChangeChildCount(int32_t delta)
 {
-  nsresult rv;
-
   uint32_t childCount = 0;
-  m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadChildrenColumnToken, childCount);
+  m_meta->Props().GetUInt32("children", &childCount, 0);
 
   NS_WARNING_ASSERTION(childCount != 0 || delta > 0, "child count gone negative");
   childCount += delta;
 
   NS_WARNING_ASSERTION((int32_t) childCount >= 0, "child count gone to 0 or below");
-  if ((int32_t) childCount < 0)	// force child count to >= 0
+  if ((int32_t) childCount < 0) {
     childCount = 0;
+  }
 
-  rv = m_mdbDB->UInt32ToRowCellColumn(m_metaRow, m_mdbDB->m_threadChildrenColumnToken, childCount);
+  m_meta->Props().SetUInt32("children", childCount);
   m_numChildren = childCount;
-  return rv;
+  return NS_OK;
 }
 
 nsresult nsMsgThread::ChangeUnreadChildCount(int32_t delta)
 {
-  nsresult rv;
-
   uint32_t childCount = 0;
-  m_mdbDB->RowCellColumnToUInt32(m_metaRow, m_mdbDB->m_threadUnreadChildrenColumnToken, childCount);
+  m_meta->Props().GetUInt32("numUnreadChildren", &childCount, 0);
   childCount += delta;
-  if ((int32_t) childCount < 0)
-  {
-#ifdef DEBUG_bienvenu1
-    NS_ASSERTION(false, "negative unread child count");
-#endif
+  if ((int32_t) childCount < 0) {
     childCount = 0;
   }
-  rv = m_mdbDB->UInt32ToRowCellColumn(m_metaRow, m_mdbDB->m_threadUnreadChildrenColumnToken, childCount);
+  m_meta->Props().SetUInt32("numUnreadChildren", childCount);
   m_numUnreadChildren = childCount;
-  return rv;
+  return NS_OK;
 }
 
 nsresult nsMsgThread::SetThreadRootKey(nsMsgKey threadRootKey)
 {
   m_threadRootKey = threadRootKey;
-  return m_mdbDB->UInt32ToRowCellColumn(m_metaRow, m_mdbDB->m_threadRootKeyColumnToken, threadRootKey);
+  m_meta->Props().SetUInt32("threadRoot", threadRootKey);
+  return NS_OK;
 }
 
 nsresult nsMsgThread::GetChildHdrForKey(nsMsgKey desiredKey, nsIMsgDBHdr **result, int32_t *resultIndex)
@@ -1048,7 +1000,7 @@ nsresult nsMsgThread::GetChildHdrForKey(nsMsgKey desiredKey, nsIMsgDBHdr **resul
             // otherwise, let's try to figure out which thread
             // this message really belongs to.
             nsCOMPtr<nsIMsgThread> threadKeyThread = 
-                  dont_AddRef(m_mdbDB->GetThreadForThreadId(threadKey));
+                  dont_AddRef(m_summary->GetThreadForThreadId(threadKey));
             if (threadKeyThread)
             {
               nsCOMPtr<nsIMsgDBHdr> otherThreadHdr;
@@ -1061,7 +1013,7 @@ nsresult nsMsgThread::GetChildHdrForKey(nsMsgKey desiredKey, nsIMsgDBHdr **resul
                 threadKeyThread->RemoveChildHdr(otherThreadHdr, nullptr);
                 bool newThread;
                 nsMsgHdr* msgHdr = static_cast<nsMsgHdr*>(otherThreadHdr.get());
-                m_mdbDB->ThreadNewHdr(msgHdr, newThread);
+                m_summary->ThreadNewHdr(msgHdr, newThread);
               }
               else
               {
@@ -1105,7 +1057,7 @@ NS_IMETHODIMP nsMsgThread::GetFirstUnreadChild(nsIMsgDBHdr **result)
       child->GetMessageKey(&msgKey);
 
       bool isRead;
-      rv = m_mdbDB->IsRead(msgKey, &isRead);
+      rv = m_summary->IsRead(msgKey, &isRead);
       if (NS_SUCCEEDED(rv) && !isRead)
       {
         // this is the root, so it's the best we're going to do.
@@ -1121,7 +1073,7 @@ NS_IMETHODIMP nsMsgThread::GetFirstUnreadChild(nsIMsgDBHdr **result)
         // count number of ancestors - that's our level
         while (parentId != nsMsgKey_None)
         {
-          rv = m_mdbDB->GetMsgHdrForKey(parentId, getter_AddRefs(parent));
+          rv = m_summary->GetMsgHdrForKey(parentId, getter_AddRefs(parent));
           if (parent)
           {
             parent->GetThreadParent(&parentId);
@@ -1176,5 +1128,6 @@ NS_IMETHODIMP nsMsgThread::GetNewestMsgDate(uint32_t *aResult)
 NS_IMETHODIMP nsMsgThread::SetNewestMsgDate(uint32_t aNewestMsgDate)
 {
   m_newestMsgDate = aNewestMsgDate;
-  return m_mdbDB->UInt32ToRowCellColumn(m_metaRow, m_mdbDB->m_threadNewestMsgDateColumnToken, aNewestMsgDate);
+  m_meta->Props().SetUInt32("threadNewestMsgDate", aNewestMsgDate);
+  return NS_OK;
 }

@@ -14,21 +14,21 @@
 #include "prprf.h"
 #include "nsMsgUtils.h"
 #include "nsIMsgPluggableStore.h"
+#include "nsIMsgAccountManager.h"
+#include "nsIMsgFolderCache.h"
+#include "nsIMsgFolderCacheStore.h"
+#include "nsMsgBaseCID.h"
+#include "nsIStringEnumerator.h"
+#include "nsMsgBaseCID.h"
+#include "nsServiceManagerUtils.h"
+#include "prprf.h"
 
 extern PRLogModuleInfo *IMAPOffline;
 
 using namespace mozilla;
 
-// scope for all offine ops table
-const char *kOfflineOpsScope = "ns:msg:db:row:scope:ops:all";
-const char *kOfflineOpsTableKind = "ns:msg:db:table:kind:ops";
-struct mdbOid gAllOfflineOpsTableOID;
-
 nsMailDatabase::nsMailDatabase() : m_reparse(false)
 {
-  m_mdbAllOfflineOpsTable = nullptr;
-  m_offlineOpsRowScopeToken = 0;
-  m_offlineOpsTableKindToken = 0;
 }
 
 nsMailDatabase::~nsMailDatabase()
@@ -53,19 +53,125 @@ nsresult nsMailDatabase::Open(nsMsgDBService* aDBService, nsIFile *aSummaryFile,
 
 NS_IMETHODIMP nsMailDatabase::ForceClosed()
 {
-  m_mdbAllOfflineOpsTable = nullptr;
+  m_offlineOps = nullptr;
   return nsMsgDatabase::ForceClosed();
 }
 
-// get this on demand so that only db's that have offline ops will
-// create the table.
 nsresult nsMailDatabase::GetAllOfflineOpsTable()
 {
+  if (!m_offlineOps) {
+    m_offlineOps = new SummaryList();
+  }
+  return NS_OK;
+}
+
+void nsMailDatabase::LoadOfflineOps()
+{
+  m_offlineOps = new SummaryList();
+  if (m_dbName.IsEmpty()) {
+    return;
+  }
   nsresult rv = NS_OK;
-  if (!m_mdbAllOfflineOpsTable)
-    rv = GetTableCreateIfMissing(kOfflineOpsScope, kOfflineOpsTableKind, getter_AddRefs(m_mdbAllOfflineOpsTable), 
-                                                m_offlineOpsRowScopeToken, m_offlineOpsTableKindToken) ;
-  return rv;
+  nsCOMPtr<nsIMsgFolderCacheStore> store =
+    do_GetService(NS_MSGFOLDERCACHESTORE_CONTRACTID, &rv);
+  if (NS_FAILED(rv) || !store) {
+    return;
+  }
+  nsCOMPtr<nsIUTF8StringEnumerator> names;
+  if (NS_FAILED(store->GetPropertyNames(m_dbName, getter_AddRefs(names))) ||
+      !names) {
+    return;
+  }
+  bool hasMore = false;
+  while (NS_SUCCEEDED(names->HasMore(&hasMore)) && hasMore) {
+    nsCString prop;
+    if (NS_FAILED(names->GetNext(prop)) ||
+        !StringBeginsWith(prop, NS_LITERAL_CSTRING("offlineOp:"))) {
+      continue;
+    }
+    // Format: offlineOp:<opKey>:<field>
+    int32_t secondColon = prop.FindChar(':', 10);
+    if (secondColon <= 10) {
+      continue;
+    }
+    nsAutoCString keyStr(Substring(prop, 10, secondColon - 10));
+    uint32_t opKey = 0;
+    if (PR_sscanf(keyStr.get(), "%u", &opKey) != 1) {
+      continue;
+    }
+    nsAutoCString field(Substring(prop, secondColon + 1));
+    nsCString val;
+    if (NS_FAILED(store->GetProperty(m_dbName, prop, val))) {
+      continue;
+    }
+    RefPtr<SummaryEntry> entry = m_offlineOps->GetEntry(opKey);
+    if (!entry) {
+      entry = new SummaryEntry(opKey);
+      m_offlineOps->Add(entry);
+    }
+    entry->Props().SetString(field, val);
+  }
+}
+
+void nsMailDatabase::SaveOfflineOps()
+{
+  if (m_dbName.IsEmpty()) {
+    return;
+  }
+  nsresult rv = NS_OK;
+  nsCOMPtr<nsIMsgFolderCacheStore> store =
+    do_GetService(NS_MSGFOLDERCACHESTORE_CONTRACTID, &rv);
+  if (NS_FAILED(rv) || !store) {
+    return;
+  }
+
+  // Clear previously saved offlineOp:* entries for this folder.
+  nsTArray<nsCString> toRemove;
+  nsCOMPtr<nsIUTF8StringEnumerator> names;
+  if (NS_SUCCEEDED(store->GetPropertyNames(m_dbName, getter_AddRefs(names))) &&
+      names) {
+    bool hasMore = false;
+    while (NS_SUCCEEDED(names->HasMore(&hasMore)) && hasMore) {
+      nsCString prop;
+      if (NS_SUCCEEDED(names->GetNext(prop)) &&
+          StringBeginsWith(prop, NS_LITERAL_CSTRING("offlineOp:"))) {
+        toRemove.AppendElement(prop);
+      }
+    }
+  }
+  for (size_t i = 0; i < toRemove.Length(); i++) {
+    store->RemoveProperty(m_dbName, toRemove[i]);
+  }
+
+  if (m_offlineOps) {
+    uint32_t count = m_offlineOps->GetCount();
+    for (uint32_t i = 0; i < count; i++) {
+      SummaryEntry* entry = m_offlineOps->GetAt(i);
+      if (!entry) {
+        continue;
+      }
+      nsAutoCString prefix;
+      prefix.AssignLiteral("offlineOp:");
+      prefix.AppendInt(entry->GetKey());
+      prefix.Append(':');
+      for (auto iter = entry->Props().Table().ConstIter(); !iter.Done(); iter.Next()) {
+        nsAutoCString fullKey(prefix);
+        fullKey.Append(iter.Key());
+        store->SetProperty(m_dbName, fullKey, iter.Data());
+      }
+    }
+  }
+
+  // Flush promptly so queued IMAP actions survive a crash.
+  nsCOMPtr<nsIMsgAccountManager> accountMgr =
+    do_GetService(NS_MSGACCOUNTMANAGER_CONTRACTID, &rv);
+  if (NS_SUCCEEDED(rv) && accountMgr) {
+    nsCOMPtr<nsIMsgFolderCache> folderCache;
+    if (NS_SUCCEEDED(accountMgr->GetFolderCache(getter_AddRefs(folderCache))) &&
+        folderCache) {
+      folderCache->Commit(true);
+    }
+  }
 }
 
 NS_IMETHODIMP nsMailDatabase::StartBatch()
@@ -143,80 +249,68 @@ NS_IMETHODIMP nsMailDatabase::SetSummaryValid(bool aValid)
   return msgStore->SetSummaryFileValid(m_folder, this, aValid);
 }
 
-NS_IMETHODIMP  nsMailDatabase::RemoveOfflineOp(nsIMsgOfflineImapOperation *op)
+NS_IMETHODIMP nsMailDatabase::RemoveOfflineOp(nsIMsgOfflineImapOperation *op)
 {
-  
   nsresult rv = GetAllOfflineOpsTable();
   NS_ENSURE_SUCCESS(rv, rv);
-  
-  if (!op || !m_mdbAllOfflineOpsTable)
+
+  if (!op || !m_offlineOps) {
     return NS_ERROR_NULL_POINTER;
-  nsMsgOfflineImapOperation* offlineOp = static_cast<nsMsgOfflineImapOperation*>(op);  // closed system, so this is ok
-  nsIMdbRow* row = offlineOp->GetMDBRow();
-  rv = m_mdbAllOfflineOpsTable->CutRow(GetEnv(), row);
-  row->CutAllColumns(GetEnv());
-  return rv;
+  }
+  nsMsgOfflineImapOperation* offlineOp = static_cast<nsMsgOfflineImapOperation*>(op);
+  SummaryEntry* row = offlineOp->GetEntry();
+  if (!row) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  m_offlineOps->Remove(row);
+  row->Clear();
+  SaveOfflineOps();
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMailDatabase::GetOfflineOpForKey(nsMsgKey msgKey, bool create, nsIMsgOfflineImapOperation **offlineOp)
 {
-  mdb_bool	hasOid;
-  mdbOid		rowObjectId;
-  nsresult err;
-
-  if (!IMAPOffline)
+  if (!IMAPOffline) {
     IMAPOffline = PR_NewLogModule("IMAPOFFLINE");
+  }
   nsresult rv = GetAllOfflineOpsTable();
   NS_ENSURE_SUCCESS(rv, rv);
-  
-  if (!offlineOp || !m_mdbAllOfflineOpsTable)
+
+  if (!offlineOp || !m_offlineOps) {
     return NS_ERROR_NULL_POINTER;
-  
-  *offlineOp = NULL;
-  
-  rowObjectId.mOid_Id = msgKey;
-  rowObjectId.mOid_Scope = m_offlineOpsRowScopeToken;
-  err = m_mdbAllOfflineOpsTable->HasOid(GetEnv(), &rowObjectId, &hasOid);
-  if (NS_SUCCEEDED(err) && m_mdbStore && (hasOid  || create))
-  {
-    nsCOMPtr <nsIMdbRow> offlineOpRow;
-    err = m_mdbStore->GetRow(GetEnv(), &rowObjectId, getter_AddRefs(offlineOpRow));
-    
-    if (create)
-    {
-      if (!offlineOpRow)
-      {
-        err  = m_mdbStore->NewRowWithOid(GetEnv(), &rowObjectId, getter_AddRefs(offlineOpRow));
-        NS_ENSURE_SUCCESS(err, err);
-      }
-      if (offlineOpRow && !hasOid)
-        m_mdbAllOfflineOpsTable->AddRow(GetEnv(), offlineOpRow);
-    }
-    
-    if (NS_SUCCEEDED(err) && offlineOpRow)
-    {
-      *offlineOp = new nsMsgOfflineImapOperation(this, offlineOpRow);
-      if (*offlineOp)
-        (*offlineOp)->SetMessageKey(msgKey);
-      NS_IF_ADDREF(*offlineOp);
-    }
-    if (!hasOid && m_dbFolderInfo)
-    {
-      // set initial value for flags so we don't lose them.
-      nsCOMPtr <nsIMsgDBHdr> msgHdr;
-      GetMsgHdrForKey(msgKey, getter_AddRefs(msgHdr));
-      if (msgHdr)
-      {
-        uint32_t flags;
-        msgHdr->GetFlags(&flags);
-        (*offlineOp)->SetNewFlags(flags);
-      }
-      int32_t newFlags;
-      m_dbFolderInfo->OrFlags(nsMsgFolderFlags::OfflineEvents, &newFlags);
-    }
   }
-  
-  return err;
+
+  *offlineOp = nullptr;
+
+  RefPtr<SummaryEntry> offlineOpRow = m_offlineOps->GetEntry(msgKey);
+  bool hadRow = (offlineOpRow != nullptr);
+
+  if (!offlineOpRow && !create) {
+    return NS_OK;
+  }
+  if (!offlineOpRow && create) {
+    offlineOpRow = new SummaryEntry(msgKey);
+    m_offlineOps->Add(offlineOpRow);
+  }
+
+  *offlineOp = new nsMsgOfflineImapOperation(this, offlineOpRow);
+  if (*offlineOp) {
+    (*offlineOp)->SetMessageKey(msgKey);
+    NS_ADDREF(*offlineOp);
+  }
+  if (!hadRow && m_dbFolderInfo && *offlineOp) {
+    nsCOMPtr<nsIMsgDBHdr> msgHdr;
+    GetMsgHdrForKey(msgKey, getter_AddRefs(msgHdr));
+    if (msgHdr) {
+      uint32_t flags = 0;
+      msgHdr->GetFlags(&flags);
+      (*offlineOp)->SetNewFlags(flags);
+    }
+    int32_t newFlags = 0;
+    m_dbFolderInfo->OrFlags(nsMsgFolderFlags::OfflineEvents, &newFlags);
+  }
+
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMailDatabase::EnumerateOfflineOps(nsISimpleEnumerator **enumerator)
@@ -231,46 +325,34 @@ NS_IMETHODIMP nsMailDatabase::ListAllOfflineOpIds(nsTArray<nsMsgKey> *offlineOpI
   NS_ENSURE_ARG(offlineOpIds);
   nsresult rv = GetAllOfflineOpsTable();
   NS_ENSURE_SUCCESS(rv, rv);
-  nsIMdbTableRowCursor *rowCursor;
-  if (!IMAPOffline)
+  if (!IMAPOffline) {
     IMAPOffline = PR_NewLogModule("IMAPOFFLINE");
+  }
 
-  if (m_mdbAllOfflineOpsTable)
-  {
-    nsresult err = m_mdbAllOfflineOpsTable->GetTableRowCursor(GetEnv(), -1, &rowCursor);
-    while (NS_SUCCEEDED(err) && rowCursor)
-    {
-      mdbOid outOid;
-      mdb_pos	outPos;
-      
-      err = rowCursor->NextRowOid(GetEnv(), &outOid, &outPos);
-      // is this right? Mork is returning a 0 id, but that should valid.
-      if (outPos < 0 || outOid.mOid_Id == (mdb_id) -1)
-        break;
-      if (NS_SUCCEEDED(err))
-      {
-        offlineOpIds->AppendElement(outOid.mOid_Id);
-        if (MOZ_LOG_TEST(IMAPOffline, LogLevel::Info))
-        {
-          nsCOMPtr <nsIMsgOfflineImapOperation> offlineOp;
-          GetOfflineOpForKey(outOid.mOid_Id, false, getter_AddRefs(offlineOp));
-          if (offlineOp)
-          {
-            nsMsgOfflineImapOperation *logOp = static_cast<nsMsgOfflineImapOperation *>(static_cast<nsIMsgOfflineImapOperation *>(offlineOp.get()));
-            if (logOp)
-              logOp->Log(IMAPOffline);
-
+  if (m_offlineOps) {
+    uint32_t count = m_offlineOps->GetCount();
+    for (uint32_t i = 0; i < count; i++) {
+      SummaryEntry* row = m_offlineOps->GetAt(i);
+      if (!row) {
+        continue;
+      }
+      nsMsgKey key = row->GetKey();
+      offlineOpIds->AppendElement(key);
+      if (MOZ_LOG_TEST(IMAPOffline, LogLevel::Info)) {
+        nsCOMPtr<nsIMsgOfflineImapOperation> offlineOp;
+        GetOfflineOpForKey(key, false, getter_AddRefs(offlineOp));
+        if (offlineOp) {
+          nsMsgOfflineImapOperation *logOp = static_cast<nsMsgOfflineImapOperation *>(offlineOp.get());
+          if (logOp) {
+            logOp->Log(IMAPOffline);
           }
         }
       }
     }
-    // TODO: would it cause a problem to replace this with "rv = err;" ?
-    rv = (NS_SUCCEEDED(err)) ? NS_OK : NS_ERROR_FAILURE;
-    rowCursor->Release();
   }
 
   offlineOpIds->Sort();
-  return rv;
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMailDatabase::ListAllOfflineDeletes(nsTArray<nsMsgKey> *offlineDeletes)
@@ -279,46 +361,27 @@ NS_IMETHODIMP nsMailDatabase::ListAllOfflineDeletes(nsTArray<nsMsgKey> *offlineD
 
   nsresult rv = GetAllOfflineOpsTable();
   NS_ENSURE_SUCCESS(rv, rv);
-  nsIMdbTableRowCursor *rowCursor;
-  if (m_mdbAllOfflineOpsTable)
-  {
-    nsresult err = m_mdbAllOfflineOpsTable->GetTableRowCursor(GetEnv(), -1, &rowCursor);
-    while (NS_SUCCEEDED(err) && rowCursor)
-    {
-      mdbOid outOid;
-      mdb_pos outPos;
-      nsIMdbRow* offlineOpRow;
-
-      err = rowCursor->NextRow(GetEnv(), &offlineOpRow, &outPos);
-      // is this right? Mork is returning a 0 id, but that should valid.
-      if (outPos < 0 || offlineOpRow == nullptr)
-        break;
-      if (NS_SUCCEEDED(err))
-      {
-        offlineOpRow->GetOid(GetEnv(), &outOid);
-        nsIMsgOfflineImapOperation *offlineOp = new nsMsgOfflineImapOperation(this, offlineOpRow);
-        if (offlineOp)
-        {
-          NS_ADDREF(offlineOp);
-          imapMessageFlagsType newFlags;
-          nsOfflineImapOperationType opType;
-          
-          offlineOp->GetOperation(&opType);
-          offlineOp->GetNewFlags(&newFlags);
-          if (opType & nsIMsgOfflineImapOperation::kMsgMoved || 
-            ((opType & nsIMsgOfflineImapOperation::kFlagsChanged) 
-            && (newFlags & nsIMsgOfflineImapOperation::kMsgMarkedDeleted)))
-            offlineDeletes->AppendElement(outOid.mOid_Id);
-          NS_RELEASE(offlineOp);
-        }
-        offlineOpRow->Release();
+  if (m_offlineOps) {
+    uint32_t count = m_offlineOps->GetCount();
+    for (uint32_t i = 0; i < count; i++) {
+      SummaryEntry* offlineOpRow = m_offlineOps->GetAt(i);
+      if (!offlineOpRow) {
+        continue;
+      }
+      RefPtr<nsMsgOfflineImapOperation> offlineOp =
+        new nsMsgOfflineImapOperation(this, offlineOpRow);
+      imapMessageFlagsType newFlags = 0;
+      nsOfflineImapOperationType opType = 0;
+      offlineOp->GetOperation(&opType);
+      offlineOp->GetNewFlags(&newFlags);
+      if ((opType & nsIMsgOfflineImapOperation::kMsgMoved) ||
+          ((opType & nsIMsgOfflineImapOperation::kFlagsChanged) &&
+           (newFlags & nsIMsgOfflineImapOperation::kMsgMarkedDeleted))) {
+        offlineDeletes->AppendElement(offlineOpRow->GetKey());
       }
     }
-    // TODO: would it cause a problem to replace this with "rv = err;" ?
-    rv = (NS_SUCCEEDED(err)) ? NS_OK : NS_ERROR_FAILURE;
-    rowCursor->Release();
   }
-  return rv;
+  return NS_OK;
 }
 
 // This is used to remember that the db is out of sync with the mail folder
@@ -331,105 +394,63 @@ void nsMailDatabase::SetReparse(bool reparse)
 class nsMsgOfflineOpEnumerator : public nsISimpleEnumerator {
 public:
   NS_DECL_ISUPPORTS
-
-  // nsISimpleEnumerator methods:
   NS_DECL_NSISIMPLEENUMERATOR
 
   explicit nsMsgOfflineOpEnumerator(nsMailDatabase* db);
 
 protected:
   virtual ~nsMsgOfflineOpEnumerator();
-  nsresult					GetRowCursor();
-  nsresult					PrefetchNext();
-  nsMailDatabase*              mDB;
-  nsIMdbTableRowCursor*       mRowCursor;
-  nsCOMPtr <nsIMsgOfflineImapOperation> mResultOp;
-  bool              mDone;
-  bool						mNextPrefetched;
+  nsresult PrefetchNext();
+  nsMailDatabase* mDB;
+  uint32_t mIndex;
+  nsCOMPtr<nsIMsgOfflineImapOperation> mResultOp;
+  bool mDone;
+  bool mNextPrefetched;
 };
 
 nsMsgOfflineOpEnumerator::nsMsgOfflineOpEnumerator(nsMailDatabase* db)
-    : mDB(db), mRowCursor(nullptr), mDone(false)
+  : mDB(db), mIndex(0), mDone(false), mNextPrefetched(false)
 {
   NS_ADDREF(mDB);
-  mNextPrefetched = false;
 }
 
 nsMsgOfflineOpEnumerator::~nsMsgOfflineOpEnumerator()
 {
-  NS_IF_RELEASE(mRowCursor);
   NS_RELEASE(mDB);
 }
 
 NS_IMPL_ISUPPORTS(nsMsgOfflineOpEnumerator, nsISimpleEnumerator)
-
-nsresult nsMsgOfflineOpEnumerator::GetRowCursor()
-{
-  nsresult rv = NS_OK;
-  mDone = false;
-
-  if (!mDB || !mDB->m_mdbAllOfflineOpsTable)
-    return NS_ERROR_NULL_POINTER;
-
-  rv = mDB->m_mdbAllOfflineOpsTable->GetTableRowCursor(mDB->GetEnv(), -1, &mRowCursor);
-  return rv;
-}
 
 NS_IMETHODIMP nsMsgOfflineOpEnumerator::GetNext(nsISupports **aItem)
 {
   NS_ENSURE_ARG_POINTER(aItem);
 
   nsresult rv = NS_OK;
-  if (!mNextPrefetched)
+  if (!mNextPrefetched) {
     rv = PrefetchNext();
-  if (NS_SUCCEEDED(rv))
-  {
-    if (mResultOp) 
-    {
-      *aItem = mResultOp;
-      NS_ADDREF(*aItem);
-      mNextPrefetched = false;
-    }
+  }
+  if (NS_SUCCEEDED(rv) && mResultOp) {
+    *aItem = mResultOp;
+    NS_ADDREF(*aItem);
+    mNextPrefetched = false;
   }
   return rv;
 }
 
 nsresult nsMsgOfflineOpEnumerator::PrefetchNext()
 {
-  nsresult rv = NS_OK;
-  nsIMdbRow* offlineOpRow;
-  mdb_pos rowPos;
-
-  if (!mRowCursor)
-  {
-    rv = GetRowCursor();
-    if (NS_FAILED(rv))
-      return rv;
-  }
-
-  rv = mRowCursor->NextRow(mDB->GetEnv(), &offlineOpRow, &rowPos);
-  if (!offlineOpRow) 
-  {
+  if (!mDB || !mDB->m_offlineOps) {
     mDone = true;
     return NS_ERROR_FAILURE;
   }
-  if (NS_FAILED(rv)) 
-  {
+  SummaryEntry* offlineOpRow = mDB->m_offlineOps->GetAt(mIndex++);
+  if (!offlineOpRow) {
     mDone = true;
-    return rv;
+    return NS_ERROR_FAILURE;
   }
-
-  nsIMsgOfflineImapOperation *op = new nsMsgOfflineImapOperation(mDB, offlineOpRow);
-  mResultOp = op;
-  if (!op)
-    return NS_ERROR_OUT_OF_MEMORY;
-
-  if (mResultOp) 
-  {
-    mNextPrefetched = true;
-    return NS_OK;
-  }
-  return NS_ERROR_FAILURE;
+  mResultOp = new nsMsgOfflineImapOperation(mDB, offlineOpRow);
+  mNextPrefetched = true;
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgOfflineOpEnumerator::HasMoreElements(bool *aResult)

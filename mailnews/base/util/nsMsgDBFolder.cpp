@@ -6,6 +6,7 @@
 #include "msgCore.h"
 #include "nsUnicharUtils.h"
 #include "nsMsgDBFolder.h"
+#include "SummaryFile.h"
 #include "nsMsgFolderFlags.h"
 #include "nsIPrefBranch.h"
 #include "nsIPrefService.h"
@@ -623,15 +624,7 @@ nsresult nsMsgDBFolder::ReadDBFolderInfo(bool force)
   // and, we might get stale info, so don't do it.
   if (!mInitializedFromCache)
   {
-    nsCOMPtr <nsIFile> dbPath;
-    result = GetFolderCacheKey(getter_AddRefs(dbPath), true /* createDBIfMissing */);
-    if (dbPath)
-    {
-      nsCOMPtr <nsIMsgFolderCacheElement> cacheElement;
-      result = GetFolderCacheElemFromFile(dbPath, getter_AddRefs(cacheElement));
-      if (NS_SUCCEEDED(result) && cacheElement)
-        result = ReadFromFolderCacheElem(cacheElement);
-    }
+    result = ReadFromSummaryHeader();
   }
 
   if (force || !mInitializedFromCache)
@@ -1268,27 +1261,25 @@ NS_IMETHODIMP nsMsgDBFolder::GetFlags(uint32_t *_retval)
   return NS_OK;
 }
 
-NS_IMETHODIMP nsMsgDBFolder::ReadFromFolderCacheElem(nsIMsgFolderCacheElement *element)
+NS_IMETHODIMP nsMsgDBFolder::ReadFromSummaryHeader()
 {
-  nsresult rv = NS_OK;
-  nsCString charset;
-
-  element->GetInt32Property("flags", (int32_t *) &mFlags);
-  element->GetInt32Property("totalMsgs", &mNumTotalMessages);
-  element->GetInt32Property("totalUnreadMsgs", &mNumUnreadMessages);
-  element->GetInt32Property("pendingUnreadMsgs", &mNumPendingUnreadMessages);
-  element->GetInt32Property("pendingMsgs", &mNumPendingTotalMessages);
-  element->GetInt64Property("expungedBytes", &mExpungedBytes);
-  element->GetInt64Property("folderSize", &mFolderSize);
-  element->GetStringProperty("charset", mCharset);
-
-#ifdef DEBUG_bienvenu1
-  nsCString uri;
-  GetURI(uri);
-  printf("read total %ld for %s\n", mNumTotalMessages, uri.get());
-#endif
+  nsCOMPtr<nsIFile> dbPath;
+  if (NS_SUCCEEDED(GetFolderCacheKey(getter_AddRefs(dbPath), false)) && dbPath) {
+    SummaryHeader hdr;
+    SummaryPropertyBag folderInfo;
+    if (NS_SUCCEEDED(SummaryFile::ReadHeaderOnly(dbPath, hdr, &folderInfo))) {
+      mFlags = hdr.mFolderFlags;
+      mNumTotalMessages = static_cast<int32_t>(hdr.mNumMsgs);
+      mNumUnreadMessages = static_cast<int32_t>(hdr.mNumUnreadMsgs);
+      mNumPendingUnreadMessages = static_cast<int32_t>(hdr.mPendingUnreadMsgs);
+      mNumPendingTotalMessages = static_cast<int32_t>(hdr.mPendingMsgs);
+      mExpungedBytes = static_cast<int64_t>(hdr.mDeletedBytes);
+      mFolderSize = static_cast<int64_t>(hdr.mFolderSize);
+      folderInfo.GetString("charSet", mCharset);
+    }
+  }
   mInitializedFromCache = true;
-  return rv;
+  return NS_OK;
 }
 
 nsresult nsMsgDBFolder::GetFolderCacheKey(nsIFile **aFile, bool createDBIfMissing /* = false */)
@@ -1358,12 +1349,10 @@ NS_IMETHODIMP nsMsgDBFolder::WriteToFolderCache(nsIMsgFolderCache *folderCache, 
 #endif
     if (NS_SUCCEEDED(rv) && dbPath)
     {
-      nsCString persistentPath;
-      rv = dbPath->GetPersistentDescriptor(persistentPath);
-      NS_ENSURE_SUCCESS(rv, rv);
-      rv = folderCache->GetCacheElement(persistentPath, true, getter_AddRefs(cacheElement));
-      if (NS_SUCCEEDED(rv) && cacheElement)
-        rv = WriteToFolderCacheElem(cacheElement);
+      rv = WriteToSummaryHeader();
+      if (NS_SUCCEEDED(rv) && mDatabase) {
+        mDatabase->Commit(nsMsgDBCommitType::kSessionCommit);
+      }
     }
   }
 
@@ -1396,25 +1385,25 @@ NS_IMETHODIMP nsMsgDBFolder::WriteToFolderCache(nsIMsgFolderCache *folderCache, 
   return rv;
 }
 
-NS_IMETHODIMP nsMsgDBFolder::WriteToFolderCacheElem(nsIMsgFolderCacheElement *element)
+NS_IMETHODIMP nsMsgDBFolder::WriteToSummaryHeader()
 {
-  nsresult rv = NS_OK;
-
-  element->SetInt32Property("flags", (int32_t) mFlags);
-  element->SetInt32Property("totalMsgs", mNumTotalMessages);
-  element->SetInt32Property("totalUnreadMsgs", mNumUnreadMessages);
-  element->SetInt32Property("pendingUnreadMsgs", mNumPendingUnreadMessages);
-  element->SetInt32Property("pendingMsgs", mNumPendingTotalMessages);
-  element->SetInt64Property("expungedBytes", mExpungedBytes);
-  element->SetInt64Property("folderSize", mFolderSize);
-  element->SetStringProperty("charset", mCharset);
-
-#ifdef DEBUG_bienvenu1
-  nsCString uri;
-  GetURI(uri);
-  printf("writing total %ld for %s\n", mNumTotalMessages, uri.get());
-#endif
-  return rv;
+  if (mDatabase) {
+    nsCOMPtr<nsIDBFolderInfo> folderInfo;
+    if (NS_SUCCEEDED(mDatabase->GetDBFolderInfo(getter_AddRefs(folderInfo))) &&
+        folderInfo) {
+      folderInfo->SetFlags(static_cast<int32_t>(mFlags));
+      folderInfo->SetNumMessages(mNumTotalMessages);
+      folderInfo->SetNumUnreadMessages(mNumUnreadMessages);
+      folderInfo->SetImapUnreadPendingMessages(mNumPendingUnreadMessages);
+      folderInfo->SetImapTotalPendingMessages(mNumPendingTotalMessages);
+      folderInfo->SetExpungedBytes(mExpungedBytes);
+      folderInfo->SetFolderSize(mFolderSize);
+      if (!mCharset.IsEmpty()) {
+        folderInfo->SetCharacterSet(mCharset);
+      }
+    }
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP

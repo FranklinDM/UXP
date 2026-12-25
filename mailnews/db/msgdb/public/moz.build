@@ -22,5 +22,7 @@ EXPORTS += [
     'nsMsgHdr.h',
     'nsMsgThread.h',
     'nsNewsDatabase.h',
+    'SummaryFile.h',
+    'SummaryTypes.h',
 ]
 

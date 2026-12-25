@@ -4,7 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 /**
- * @defgroup msgdb Mailnews message database
+ * @defgroup msgdb Mailnews message summary
  * This module is the access point to locally-stored databases.
  *
  * These databases are stored in .msf files. Each file contains useful cached

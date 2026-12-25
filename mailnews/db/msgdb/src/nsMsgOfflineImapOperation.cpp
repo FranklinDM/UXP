@@ -31,7 +31,7 @@ NS_IMPL_ISUPPORTS(nsMsgOfflineImapOperation, nsIMsgOfflineImapOperation)
 #define PROP_MSG_SIZE "msgSize"
 #define PROP_PLAYINGBACK "inPlayback"
 
-nsMsgOfflineImapOperation::nsMsgOfflineImapOperation(nsMsgDatabase *db, nsIMdbRow *row)
+nsMsgOfflineImapOperation::nsMsgOfflineImapOperation(nsMsgDatabase *db, SummaryEntry *row)
 {
   NS_ASSERTION(db, "can't have null db");
   NS_ASSERTION(row, "can't have null row");
@@ -39,22 +39,20 @@ nsMsgOfflineImapOperation::nsMsgOfflineImapOperation(nsMsgDatabase *db, nsIMdbRo
   m_operationFlags = 0;
   m_messageKey = nsMsgKey_None;
   m_sourceMessageKey = nsMsgKey_None;
-  m_mdb = db;
-  NS_ADDREF(m_mdb);
-  m_mdbRow = row;
+  m_summary = db;
+  NS_ADDREF(m_summary);
+  m_entry = row;
   m_newFlags = 0;
-  m_mdb->GetUint32Property(m_mdbRow, PROP_OPERATION, (uint32_t *) &m_operation, 0);
-  m_mdb->GetUint32Property(m_mdbRow, PROP_MESSAGE_KEY, &m_messageKey, 0);
-  m_mdb->GetUint32Property(m_mdbRow, PROP_OPERATION_FLAGS, &m_operationFlags, 0);
-  m_mdb->GetUint32Property(m_mdbRow, PROP_NEW_FLAGS, (uint32_t *) &m_newFlags, 0);
+  m_entry->Props().GetUInt32(PROP_OPERATION, (uint32_t *) &m_operation, 0);
+  m_entry->Props().GetUInt32(PROP_MESSAGE_KEY, &m_messageKey, 0);
+  m_entry->Props().GetUInt32(PROP_OPERATION_FLAGS, &m_operationFlags, 0);
+  m_entry->Props().GetUInt32(PROP_NEW_FLAGS, (uint32_t *) &m_newFlags, 0);
 }
 
 nsMsgOfflineImapOperation::~nsMsgOfflineImapOperation()
 {
-  // clear the row first, in case we're holding the last reference
-  // to the db.
-  m_mdbRow = nullptr;
-  NS_IF_RELEASE(m_mdb);
+  m_entry = nullptr;
+  NS_IF_RELEASE(m_summary);
 }
 
 /* attribute nsOfflineImapOperationType operation; */
@@ -71,7 +69,8 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::SetOperation(nsOfflineImapOperationType
     MOZ_LOG(IMAPOffline, LogLevel::Info, ("msg id %x setOperation was %x add %x", m_messageKey, m_operation, aOperation));
 
   m_operation |= aOperation;
-  return m_mdb->SetUint32Property(m_mdbRow, PROP_OPERATION, m_operation);
+  m_entry->Props().SetUInt32(PROP_OPERATION, m_operation);
+  return NS_OK;
 }
 
 /* void clearOperation (in nsOfflineImapOperationType operation); */
@@ -91,7 +90,8 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::ClearOperation(nsOfflineImapOperationTy
     m_copyDestinations.RemoveElementAt(0);
     break;
   }
-  return m_mdb->SetUint32Property(m_mdbRow, PROP_OPERATION, m_operation);
+  m_entry->Props().SetUInt32(PROP_OPERATION, m_operation);
+  return NS_OK;
 }
 
 /* attribute nsMsgKey messageKey; */
@@ -105,20 +105,22 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::GetMessageKey(nsMsgKey *aMessageKey)
 NS_IMETHODIMP nsMsgOfflineImapOperation::SetMessageKey(nsMsgKey aMessageKey)
 {
   m_messageKey = aMessageKey;
-  return m_mdb->SetUint32Property(m_mdbRow, PROP_MESSAGE_KEY, m_messageKey);
+  m_entry->Props().SetUInt32(PROP_MESSAGE_KEY, m_messageKey);
+  return NS_OK;
 }
 
 /* attribute nsMsgKey srcMessageKey; */
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetSrcMessageKey(nsMsgKey *aMessageKey)
 {
   NS_ENSURE_ARG(aMessageKey);
-  return m_mdb->GetUint32Property(m_mdbRow, PROP_SRC_MESSAGE_KEY, aMessageKey, nsMsgKey_None);
+  return m_entry->Props().GetUInt32(PROP_SRC_MESSAGE_KEY, aMessageKey, nsMsgKey_None);
 }
 
 NS_IMETHODIMP nsMsgOfflineImapOperation::SetSrcMessageKey(nsMsgKey aMessageKey)
 {
-  m_messageKey = aMessageKey;
-  return m_mdb->SetUint32Property(m_mdbRow, PROP_SRC_MESSAGE_KEY, m_messageKey);
+  m_sourceMessageKey = aMessageKey;
+  m_entry->Props().SetUInt32(PROP_SRC_MESSAGE_KEY, m_sourceMessageKey);
+  return NS_OK;
 }
 
 /* attribute imapMessageFlagsType flagOperation; */
@@ -137,15 +139,16 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::SetFlagOperation(imapMessageFlagsType a
   nsresult rv = SetNewFlags(aFlagOperation);
   NS_ENSURE_SUCCESS(rv, rv);
   m_operationFlags |= aFlagOperation;
-  return m_mdb->SetUint32Property(m_mdbRow, PROP_OPERATION_FLAGS, m_operationFlags);
+  m_entry->Props().SetUInt32(PROP_OPERATION_FLAGS, m_operationFlags);
+  return NS_OK;
 }
 
 /* attribute imapMessageFlagsType flagOperation; */
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetNewFlags(imapMessageFlagsType *aNewFlags)
 {
   NS_ENSURE_ARG(aNewFlags);
-  uint32_t flags;
-  nsresult rv = m_mdb->GetUint32Property(m_mdbRow, PROP_NEW_FLAGS, &flags, 0);
+  uint32_t flags = 0;
+  nsresult rv = m_entry->Props().GetUInt32(PROP_NEW_FLAGS, &flags, 0);
   *aNewFlags = m_newFlags = (imapMessageFlagsType) flags;
   return rv;
 }
@@ -155,7 +158,8 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::SetNewFlags(imapMessageFlagsType aNewFl
   if (MOZ_LOG_TEST(IMAPOffline, LogLevel::Info) && m_newFlags != aNewFlags)
     MOZ_LOG(IMAPOffline, LogLevel::Info, ("msg id %x SetNewFlags was %x to %x", m_messageKey, m_newFlags, aNewFlags));
   m_newFlags = aNewFlags;
-  return m_mdb->SetUint32Property(m_mdbRow, PROP_NEW_FLAGS, m_newFlags);
+  m_entry->Props().SetUInt32(PROP_NEW_FLAGS, m_newFlags);
+  return NS_OK;
 }
 
 
@@ -163,7 +167,7 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::SetNewFlags(imapMessageFlagsType aNewFl
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetDestinationFolderURI(char * *aDestinationFolderURI)
 {
   NS_ENSURE_ARG(aDestinationFolderURI);
-  (void) m_mdb->GetProperty(m_mdbRow, PROP_MOVE_DEST_FOLDER_URI, getter_Copies(m_moveDestination));
+  (void) m_entry->Props().GetString(PROP_MOVE_DEST_FOLDER_URI, m_moveDestination);
   *aDestinationFolderURI = ToNewCString(m_moveDestination);
   return (*aDestinationFolderURI) ? NS_OK : NS_ERROR_OUT_OF_MEMORY;
 }
@@ -172,34 +176,36 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::SetDestinationFolderURI(const char * aD
 {
   if (MOZ_LOG_TEST(IMAPOffline, LogLevel::Info))
     MOZ_LOG(IMAPOffline, LogLevel::Info, ("msg id %x SetDestinationFolderURI to %s", m_messageKey, aDestinationFolderURI));
-  m_moveDestination = aDestinationFolderURI ? aDestinationFolderURI : 0;
-  return m_mdb->SetProperty(m_mdbRow, PROP_MOVE_DEST_FOLDER_URI, aDestinationFolderURI);
+  m_moveDestination = aDestinationFolderURI ? aDestinationFolderURI : "";
+  m_entry->Props().SetString(PROP_MOVE_DEST_FOLDER_URI, m_moveDestination);
+  return NS_OK;
 }
 
 /* attribute string sourceFolderURI; */
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetSourceFolderURI(char * *aSourceFolderURI)
 {
   NS_ENSURE_ARG(aSourceFolderURI);
-  nsresult rv = m_mdb->GetProperty(m_mdbRow, PROP_SRC_FOLDER_URI, getter_Copies(m_sourceFolder));
+  (void) m_entry->Props().GetString(PROP_SRC_FOLDER_URI, m_sourceFolder);
   *aSourceFolderURI = ToNewCString(m_sourceFolder);
-  return rv;
+  return (*aSourceFolderURI) ? NS_OK : NS_ERROR_OUT_OF_MEMORY;
 }
 
 NS_IMETHODIMP nsMsgOfflineImapOperation::SetSourceFolderURI(const char * aSourceFolderURI)
 {
-  m_sourceFolder = aSourceFolderURI ? aSourceFolderURI : 0;
+  m_sourceFolder = aSourceFolderURI ? aSourceFolderURI : "";
   SetOperation(kMoveResult);
 
-  return m_mdb->SetProperty(m_mdbRow, PROP_SRC_FOLDER_URI, aSourceFolderURI);
+  m_entry->Props().SetString(PROP_SRC_FOLDER_URI, m_sourceFolder);
+  return NS_OK;
 }
 
 /* attribute string keyword; */
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetKeywordsToAdd(char * *aKeywords)
 {
   NS_ENSURE_ARG(aKeywords);
-  nsresult rv = m_mdb->GetProperty(m_mdbRow, PROP_KEYWORD_ADD, getter_Copies(m_keywordsToAdd));
+  (void) m_entry->Props().GetString(PROP_KEYWORD_ADD, m_keywordsToAdd);
   *aKeywords = ToNewCString(m_keywordsToAdd);
-  return rv;
+  return (*aKeywords) ? NS_OK : NS_ERROR_OUT_OF_MEMORY;
 }
 
 NS_IMETHODIMP nsMsgOfflineImapOperation::AddKeywordToAdd(const char * aKeyword)
@@ -211,9 +217,9 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::AddKeywordToAdd(const char * aKeyword)
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetKeywordsToRemove(char * *aKeywords)
 {
   NS_ENSURE_ARG(aKeywords);
-  nsresult rv = m_mdb->GetProperty(m_mdbRow, PROP_KEYWORD_REMOVE, getter_Copies(m_keywordsToRemove));
+  (void) m_entry->Props().GetString(PROP_KEYWORD_REMOVE, m_keywordsToRemove);
   *aKeywords = ToNewCString(m_keywordsToRemove);
-  return rv;
+  return (*aKeywords) ? NS_OK : NS_ERROR_OUT_OF_MEMORY;
 }
 
 nsresult nsMsgOfflineImapOperation::AddKeyword(const char *aKeyword, nsCString &addList, const char *addProp,
@@ -231,9 +237,10 @@ nsresult nsMsgOfflineImapOperation::AddKeyword(const char *aKeyword, nsCString &
   if (MsgFindKeyword(nsDependentCString(aKeyword), removeList, &startOffset, &keywordLength))
   {
     removeList.Cut(startOffset, keywordLength);
-    m_mdb->SetProperty(m_mdbRow, removeProp, removeList.get());
+    m_entry->Props().SetString(removeProp, removeList);
   }
-  return m_mdb->SetProperty(m_mdbRow, addProp, addList.get());
+  m_entry->Props().SetString(addProp, addList);
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgOfflineImapOperation::AddKeywordToRemove(const char * aKeyword)
@@ -260,7 +267,7 @@ nsresult nsMsgOfflineImapOperation::GetCopiesFromDB()
 {
   nsCString copyDests;
   m_copyDestinations.Clear();
-  nsresult rv = m_mdb->GetProperty(m_mdbRow, PROP_COPY_DESTS, getter_Copies(copyDests));
+  nsresult rv = m_entry->Props().GetString(PROP_COPY_DESTS, copyDests);
   // use 0x1 as the delimiter between folder names since it's not a legal character
   if (NS_SUCCEEDED(rv) && !copyDests.IsEmpty())
   {
@@ -293,7 +300,8 @@ nsresult nsMsgOfflineImapOperation::SetCopiesToDB()
       copyDests.Append(FOLDER_SEP_CHAR);
     copyDests.Append(m_copyDestinations.ElementAt(i));
   }
-  return m_mdb->SetProperty(m_mdbRow, PROP_COPY_DESTS, copyDests.get());
+  m_entry->Props().SetString(PROP_COPY_DESTS, copyDests);
+  return NS_OK;
 }
 
 /* attribute long numberOfCopies; */
@@ -322,23 +330,28 @@ NS_IMETHODIMP nsMsgOfflineImapOperation::GetCopyDestination(int32_t copyIndex, c
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetMsgSize(uint32_t *aMsgSize)
 {
   NS_ENSURE_ARG(aMsgSize);
-  return m_mdb->GetUint32Property(m_mdbRow, PROP_MSG_SIZE, aMsgSize, 0);
+  return m_entry->Props().GetUInt32(PROP_MSG_SIZE, aMsgSize, 0);
 }
 
 NS_IMETHODIMP nsMsgOfflineImapOperation::SetMsgSize(uint32_t aMsgSize)
 {
-  return m_mdb->SetUint32Property(m_mdbRow, PROP_MSG_SIZE, aMsgSize);
+  m_entry->Props().SetUInt32(PROP_MSG_SIZE, aMsgSize);
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgOfflineImapOperation::SetPlayingBack(bool aPlayingBack)
 {
-  return m_mdb->SetBooleanProperty(m_mdbRow, PROP_PLAYINGBACK, aPlayingBack);
+  m_entry->Props().SetUInt32(PROP_PLAYINGBACK, aPlayingBack ? 1 : 0);
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgOfflineImapOperation::GetPlayingBack(bool *aPlayingBack)
 {
   NS_ENSURE_ARG(aPlayingBack);
-  return m_mdb->GetBooleanProperty(m_mdbRow, PROP_PLAYINGBACK, aPlayingBack);
+  uint32_t val = 0;
+  nsresult rv = m_entry->Props().GetUInt32(PROP_PLAYINGBACK, &val, 0);
+  *aPlayingBack = (val != 0);
+  return rv;
 }
 
 
@@ -366,7 +379,9 @@ void nsMsgOfflineImapOperation::Log(PRLogModuleInfo *logFile)
   if (m_operation & nsIMsgOfflineImapOperation::kMsgCopy)
   {
     nsCString copyDests;
-    m_mdb->GetProperty(m_mdbRow, PROP_COPY_DESTS, getter_Copies(copyDests));
+    if (m_entry) {
+      m_entry->Props().GetString(PROP_COPY_DESTS, copyDests);
+    }
     MOZ_LOG(IMAPOffline, LogLevel::Info, ("msg id %x moveTo:%s", m_messageKey, copyDests.get()));
   }
   if (m_operation & nsIMsgOfflineImapOperation::kAppendDraft)

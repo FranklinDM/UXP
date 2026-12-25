@@ -162,8 +162,8 @@ public:
   NS_IMETHOD NotifyCompactCompleted() override;
   NS_IMETHOD Shutdown(bool shutdownChildren) override;
 
-  NS_IMETHOD WriteToFolderCacheElem(nsIMsgFolderCacheElement *element) override;
-  NS_IMETHOD ReadFromFolderCacheElem(nsIMsgFolderCacheElement *element) override;
+  NS_IMETHOD WriteToSummaryHeader() override;
+  NS_IMETHOD ReadFromSummaryHeader() override;
 
   NS_IMETHOD GetName(nsAString& aName) override;
 

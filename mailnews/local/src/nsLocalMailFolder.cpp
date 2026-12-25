@@ -10,6 +10,7 @@
 #include "msgCore.h"    // precompiled header...
 #include "nsArrayEnumerator.h"
 #include "nsLocalMailFolder.h"
+#include "SummaryFile.h"
 #include "nsMsgLocalFolderHdrs.h"
 #include "nsMsgFolderFlags.h"
 #include "nsMsgMessageFlags.h"
@@ -1042,23 +1043,36 @@ nsMsgLocalMailFolder::GetDBFolderInfoAndDB(nsIDBFolderInfo **folderInfo, nsIMsgD
   return rv;
 }
 
-NS_IMETHODIMP nsMsgLocalMailFolder::ReadFromFolderCacheElem(nsIMsgFolderCacheElement *element)
+NS_IMETHODIMP nsMsgLocalMailFolder::ReadFromSummaryHeader()
 {
-  NS_ENSURE_ARG_POINTER(element);
-  nsresult rv = nsMsgDBFolder::ReadFromFolderCacheElem(element);
+  nsresult rv = nsMsgDBFolder::ReadFromSummaryHeader();
   NS_ENSURE_SUCCESS(rv, rv);
-  nsCString utf8Name;
-  rv = element->GetStringProperty("folderName", utf8Name);
-  NS_ENSURE_SUCCESS(rv, rv);
-  CopyUTF8toUTF16(utf8Name, mName);
-  return rv;
+  nsCOMPtr<nsIFile> dbPath;
+  if (NS_SUCCEEDED(GetFolderCacheKey(getter_AddRefs(dbPath), false)) && dbPath) {
+    SummaryHeader hdr;
+    SummaryPropertyBag folderInfo;
+    if (NS_SUCCEEDED(SummaryFile::ReadHeaderOnly(dbPath, hdr, &folderInfo))) {
+      nsCString utf8Name;
+      if (NS_SUCCEEDED(folderInfo.GetString("folderName", utf8Name)) &&
+          !utf8Name.IsEmpty()) {
+        CopyUTF8toUTF16(utf8Name, mName);
+      }
+    }
+  }
+  return NS_OK;
 }
 
-NS_IMETHODIMP nsMsgLocalMailFolder::WriteToFolderCacheElem(nsIMsgFolderCacheElement *element)
+NS_IMETHODIMP nsMsgLocalMailFolder::WriteToSummaryHeader()
 {
-  NS_ENSURE_ARG_POINTER(element);
-  nsMsgDBFolder::WriteToFolderCacheElem(element);
-  return element->SetStringProperty("folderName", NS_ConvertUTF16toUTF8(mName));
+  nsMsgDBFolder::WriteToSummaryHeader();
+  if (mDatabase) {
+    nsCOMPtr<nsIDBFolderInfo> folderInfo;
+    if (NS_SUCCEEDED(mDatabase->GetDBFolderInfo(getter_AddRefs(folderInfo))) &&
+        folderInfo && !mName.IsEmpty()) {
+      folderInfo->SetFolderName(NS_ConvertUTF16toUTF8(mName));
+    }
+  }
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgLocalMailFolder::GetDeletable(bool *deletable)

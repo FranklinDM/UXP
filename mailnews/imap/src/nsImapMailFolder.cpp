@@ -7,6 +7,8 @@
 #include "prmem.h"
 #include "nsMsgImapCID.h"
 #include "nsImapMailFolder.h"
+#include "nsDBFolderInfo.h"
+#include "SummaryFile.h"
 #include "nsIFile.h"
 #include "nsIFolderListener.h"
 #include "nsCOMPtr.h"
@@ -521,28 +523,33 @@ nsresult nsImapMailFolder::CreateSubFolders(nsIFile *path)
 
     if (curFolder)
     {
-      rv = GetFolderCacheElemFromFile(dbFile, getter_AddRefs(cacheElement));
-      if (NS_SUCCEEDED(rv) && cacheElement)
+      SummaryHeader hdr;
+      SummaryPropertyBag folderInfo;
+      if (NS_SUCCEEDED(SummaryFile::ReadHeaderOnly(dbFile, hdr, &folderInfo)))
       {
         nsCString onlineFullUtf7Name;
 
-        uint32_t folderFlags;
-        rv = cacheElement->GetInt32Property("flags", (int32_t *) &folderFlags);
-        if (NS_SUCCEEDED(rv) && folderFlags & nsMsgFolderFlags::Virtual) //ignore virtual folders
+        if (hdr.mFolderFlags & nsMsgFolderFlags::Virtual) //ignore virtual folders
           continue;
-        int32_t hierarchyDelimiter;
-        rv = cacheElement->GetInt32Property("hierDelim", &hierarchyDelimiter);
-        if (NS_SUCCEEDED(rv) && hierarchyDelimiter == kOnlineHierarchySeparatorUnknown)
+        if (hdr.mHierDelim == kOnlineHierarchySeparatorUnknown)
         {
           currentFolderPath->Remove(false);
           continue; // blow away .msf files for folders with unknown delimiter.
         }
-        rv = cacheElement->GetStringProperty("onlineName", onlineFullUtf7Name);
-        if (NS_SUCCEEDED(rv) && !onlineFullUtf7Name.IsEmpty())
+        if (NS_FAILED(folderInfo.GetString("onlineName", onlineFullUtf7Name)) ||
+            onlineFullUtf7Name.IsEmpty()) {
+          folderInfo.GetString("mailboxName", onlineFullUtf7Name);
+        }
+        if (!onlineFullUtf7Name.IsEmpty())
         {
           CopyMUTF7toUTF16(onlineFullUtf7Name, currentFolderNameStr);
           char delimiter = 0;
-          GetHierarchyDelimiter(&delimiter);
+          if (hdr.mHierDelim != 0 &&
+              hdr.mHierDelim != kOnlineHierarchySeparatorUnknown) {
+            delimiter = static_cast<char>(hdr.mHierDelim);
+          } else {
+            GetHierarchyDelimiter(&delimiter);
+          }
           int32_t leafPos = currentFolderNameStr.RFindChar(delimiter);
           if (leafPos > 0)
             currentFolderNameStr.Cut(0, leafPos + 1);
@@ -1007,6 +1014,12 @@ NS_IMETHODIMP nsImapMailFolder::CreateClientSubfolderInfo(const nsACString& fold
       imapFolder->SetOnlineName(onlineName);
       imapFolder->SetHierarchyDelimiter(hierarchyDelimiter);
       imapFolder->SetBoxFlags(flags);
+      if (folderInfo) {
+        static_cast<nsDBFolderInfo*>(folderInfo.get())->SetIMAPHierarchySeparator(
+          static_cast<int16_t>(hierarchyDelimiter));
+        folderInfo->SetUint32Property("boxFlags", static_cast<uint32_t>(flags));
+        folderInfo->SetCharProperty("onlineName", onlineName);
+      }
 
       // Now that the child is created and the boxflags are set we can be sure
       // all special folder flags are known. The child may get its flags already
@@ -1035,6 +1048,9 @@ NS_IMETHODIMP nsImapMailFolder::CreateClientSubfolderInfo(const nsACString& fold
 
       flags |= nsMsgFolderFlags::Elided;
       child->SetFlags(flags);
+      if (folderInfo) {
+        folderInfo->SetFlags(static_cast<int32_t>(flags));
+      }
 
       nsString unicodeName;
       rv = CopyMUTF7toUTF16(nsCString(folderName), unicodeName);
@@ -1184,6 +1200,14 @@ NS_IMETHODIMP nsImapMailFolder::GetOnlineDelimiter(char* onlineDelimiter)
 NS_IMETHODIMP nsImapMailFolder::SetHierarchyDelimiter(char aHierarchyDelimiter)
 {
   m_hierarchyDelimiter = aHierarchyDelimiter;
+  if (mDatabase) {
+    nsCOMPtr<nsIDBFolderInfo> folderInfo;
+    if (NS_SUCCEEDED(mDatabase->GetDBFolderInfo(getter_AddRefs(folderInfo))) &&
+        folderInfo) {
+      nsDBFolderInfo* dbFolderInfo = static_cast<nsDBFolderInfo*>(folderInfo.get());
+      dbFolderInfo->SetIMAPHierarchySeparator(static_cast<int16_t>(aHierarchyDelimiter));
+    }
+  }
   return NS_OK;
 }
 
@@ -1960,59 +1984,79 @@ NS_IMETHODIMP nsImapMailFolder::MarkThreadRead(nsIMsgThread *thread)
 }
 
 
-NS_IMETHODIMP nsImapMailFolder::ReadFromFolderCacheElem(nsIMsgFolderCacheElement *element)
+NS_IMETHODIMP nsImapMailFolder::ReadFromSummaryHeader()
 {
-  nsresult rv = nsMsgDBFolder::ReadFromFolderCacheElem(element);
-  int32_t hierarchyDelimiter = kOnlineHierarchySeparatorUnknown;
-  nsCString onlineName;
-
-  element->GetInt32Property("boxFlags", &m_boxFlags);
-  if (NS_SUCCEEDED(element->GetInt32Property("hierDelim", &hierarchyDelimiter))
-      && hierarchyDelimiter != kOnlineHierarchySeparatorUnknown)
-    m_hierarchyDelimiter = (char) hierarchyDelimiter;
-  rv = element->GetStringProperty("onlineName", onlineName);
-  if (NS_SUCCEEDED(rv) && !onlineName.IsEmpty())
-    m_onlineFolderName.Assign(onlineName);
-
+  nsresult rv = nsMsgDBFolder::ReadFromSummaryHeader();
   m_aclFlags = kAclInvalid; // init to invalid value.
-  element->GetInt32Property("aclFlags", (int32_t *) &m_aclFlags);
-  element->GetInt32Property("serverTotal", &m_numServerTotalMessages);
-  element->GetInt32Property("serverUnseen", &m_numServerUnseenMessages);
-  element->GetInt32Property("serverRecent", &m_numServerRecentMessages);
-  element->GetInt32Property("nextUID", &m_nextUID);
-  int32_t lastSyncTimeInSec;
-  if ( NS_FAILED(element->GetInt32Property("lastSyncTimeInSec", (int32_t *) &lastSyncTimeInSec)) )
-    lastSyncTimeInSec = 0U;
+  int32_t lastSyncTimeInSec = 0;
+
+  nsCOMPtr<nsIFile> dbPath;
+  if (NS_SUCCEEDED(GetFolderCacheKey(getter_AddRefs(dbPath), false)) && dbPath) {
+    SummaryHeader hdr;
+    SummaryPropertyBag folderInfo;
+    if (NS_SUCCEEDED(SummaryFile::ReadHeaderOnly(dbPath, hdr, &folderInfo))) {
+      folderInfo.GetInt32("boxFlags", &m_boxFlags, m_boxFlags);
+      if (hdr.mHierDelim != 0 &&
+          hdr.mHierDelim != kOnlineHierarchySeparatorUnknown) {
+        m_hierarchyDelimiter = static_cast<char>(hdr.mHierDelim);
+      }
+      nsCString onlineName;
+      if ((NS_SUCCEEDED(folderInfo.GetString("onlineName", onlineName)) &&
+           !onlineName.IsEmpty()) ||
+          (NS_SUCCEEDED(folderInfo.GetString("mailboxName", onlineName)) &&
+           !onlineName.IsEmpty())) {
+        m_onlineFolderName.Assign(onlineName);
+      }
+      folderInfo.GetInt32("aclFlags", reinterpret_cast<int32_t*>(&m_aclFlags),
+                          static_cast<int32_t>(m_aclFlags));
+      folderInfo.GetInt32("serverTotal", &m_numServerTotalMessages, m_numServerTotalMessages);
+      folderInfo.GetInt32("serverUnseen", &m_numServerUnseenMessages, m_numServerUnseenMessages);
+      folderInfo.GetInt32("serverRecent", &m_numServerRecentMessages, m_numServerRecentMessages);
+      folderInfo.GetInt32("nextUID", &m_nextUID, m_nextUID);
+      folderInfo.GetInt32("lastSyncTimeInSec", &lastSyncTimeInSec, 0);
+    }
+  }
 
   // make sure that auto-sync state object is created
   InitAutoSyncState();
   m_autoSyncStateObj->SetLastSyncTimeInSec(lastSyncTimeInSec);
-  
+
   return rv;
 }
 
-NS_IMETHODIMP nsImapMailFolder::WriteToFolderCacheElem(nsIMsgFolderCacheElement *element)
+NS_IMETHODIMP nsImapMailFolder::WriteToSummaryHeader()
 {
-  nsresult rv = nsMsgDBFolder::WriteToFolderCacheElem(element);
-  element->SetInt32Property("boxFlags", m_boxFlags);
-  element->SetInt32Property("hierDelim", (int32_t) m_hierarchyDelimiter);
-  element->SetStringProperty("onlineName", m_onlineFolderName);
-  element->SetInt32Property("aclFlags", (int32_t) m_aclFlags);
-  element->SetInt32Property("serverTotal", m_numServerTotalMessages);
-  element->SetInt32Property("serverUnseen", m_numServerUnseenMessages);
-  element->SetInt32Property("serverRecent", m_numServerRecentMessages);
-  if (m_nextUID != (int32_t) nsMsgKey_None)
-    element->SetInt32Property("nextUID", m_nextUID);
-
-  // store folder's last sync time
-  if (m_autoSyncStateObj)
-  {
+  nsresult rv = nsMsgDBFolder::WriteToSummaryHeader();
+  int32_t lastSyncTimeInSec = 0;
+  if (m_autoSyncStateObj) {
     PRTime lastSyncTime;
     m_autoSyncStateObj->GetLastSyncTime(&lastSyncTime);
-    // store in sec
-    element->SetInt32Property("lastSyncTimeInSec", (int32_t) (lastSyncTime / PR_USEC_PER_SEC));
+    lastSyncTimeInSec = static_cast<int32_t>(lastSyncTime / PR_USEC_PER_SEC);
   }
-   
+
+  if (mDatabase) {
+    nsCOMPtr<nsIDBFolderInfo> folderInfo;
+    if (NS_SUCCEEDED(mDatabase->GetDBFolderInfo(getter_AddRefs(folderInfo))) &&
+        folderInfo) {
+      folderInfo->SetUint32Property("boxFlags", static_cast<uint32_t>(m_boxFlags));
+      static_cast<nsDBFolderInfo*>(folderInfo.get())->SetIMAPHierarchySeparator(
+        static_cast<int16_t>(m_hierarchyDelimiter));
+      if (!m_onlineFolderName.IsEmpty()) {
+        folderInfo->SetCharProperty("onlineName", m_onlineFolderName);
+      }
+      folderInfo->SetUint32Property("aclFlags", static_cast<uint32_t>(m_aclFlags));
+      folderInfo->SetUint32Property("serverTotal", static_cast<uint32_t>(m_numServerTotalMessages));
+      folderInfo->SetUint32Property("serverUnseen", static_cast<uint32_t>(m_numServerUnseenMessages));
+      folderInfo->SetUint32Property("serverRecent", static_cast<uint32_t>(m_numServerRecentMessages));
+      if (m_nextUID != static_cast<int32_t>(nsMsgKey_None)) {
+        folderInfo->SetUint32Property("nextUID", static_cast<uint32_t>(m_nextUID));
+      }
+      if (m_autoSyncStateObj) {
+        folderInfo->SetUint32Property("lastSyncTimeInSec", static_cast<uint32_t>(lastSyncTimeInSec));
+      }
+    }
+  }
+
   return rv;
 }
 

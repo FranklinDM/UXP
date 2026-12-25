@@ -11,6 +11,8 @@ SOURCES += [
     'nsMsgOfflineImapOperation.cpp',
     'nsMsgThread.cpp',
     'nsNewsDatabase.cpp',
+    'SummaryFileGrendel.cpp',
+    'SummaryPropertyBag.cpp',
 ]
 
 FINAL_LIBRARY = 'mail'

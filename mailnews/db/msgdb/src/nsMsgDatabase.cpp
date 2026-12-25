@@ -3,7 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-// this file implements the nsMsgDatabase interface using the MDB Interface.
+// This file implements the nsMsgDatabase interface over binary summary files.
 
 #include "nscore.h"
 #include "msgCore.h"
@@ -13,8 +13,7 @@
 #include "nsMsgThread.h"
 #include "nsIMsgSearchTerm.h"
 #include "nsMsgBaseCID.h"
-#include "nsMorkCID.h"
-#include "nsIMdbFactoryFactory.h"
+#include "SummaryFile.h"
 #include "mozilla/Logging.h"
 #include "prprf.h"
 #include "nsMsgDBCID.h"
@@ -24,6 +23,7 @@
 #include "nsMsgFolderFlags.h"
 #include "nsIMsgAccountManager.h"
 #include "nsIMsgDBView.h"
+#include "nsComponentManagerUtils.h"
 #include "nsIMsgFolderCache.h"
 #include "nsIMsgFolderCacheElement.h"
 #include "MailNewsTypes2.h"
@@ -111,10 +111,6 @@ NS_IMETHODIMP nsMsgDBService::OpenFolderDB(nsIMsgFolder *aFolder,
       cacheDB->m_folder = aFolder;
     cacheDB->RememberLastUseTime();
     *_retval = cacheDB; // FindInCache already addRefed.
-    // if m_thumb is set, someone is asynchronously opening the db. But our
-    // caller wants to synchronously open it, so just do it.
-    if (cacheDB->m_thumb)
-      return cacheDB->Open(this, summaryFilePath, false, aLeaveInvalidDB);
     return NS_OK;
   }
 
@@ -223,50 +219,9 @@ NS_IMETHODIMP nsMsgDBService::OpenMore(nsIMsgDatabase *aDB,
   NS_ENSURE_ARG_POINTER(_retval);
   nsMsgDatabase *msgDatabase = static_cast<nsMsgDatabase *>(aDB);
   NS_ENSURE_TRUE(msgDatabase, NS_ERROR_INVALID_ARG);
-  // Check if this db has been opened.
-  if (!msgDatabase->m_thumb)
-  {
-    *_retval = true;
-    return NS_OK;
-  }
-  nsresult rv;
-  *_retval = false;
-  PRIntervalTime startTime = PR_IntervalNow();
-  do
-  {
-    mdb_count outTotal;    // total somethings to do in operation
-    mdb_count outCurrent;  // subportion of total completed so far
-    mdb_bool outDone = false;      // is operation finished?
-    mdb_bool outBroken;     // is operation irreparably dead and broken?
-    rv = msgDatabase->m_thumb->DoMore(msgDatabase->m_mdbEnv,
-                                       &outTotal, &outCurrent, &outDone,
-                                       &outBroken);
-    if (NS_FAILED(rv))
-      break;
-    if (outDone)
-    {
-      nsCOMPtr<nsIMdbFactory> mdbFactory;
-      msgDatabase->GetMDBFactory(getter_AddRefs(mdbFactory));
-      NS_ENSURE_TRUE(mdbFactory, NS_ERROR_FAILURE);
-      rv = mdbFactory->ThumbToOpenStore(msgDatabase->m_mdbEnv, msgDatabase->m_thumb, &msgDatabase->m_mdbStore);
-      msgDatabase->m_thumb = nullptr;
-      nsCOMPtr<nsIFile> folderPath;
-      (void) msgDatabase->m_folder->GetFilePath(getter_AddRefs(folderPath));
-      nsCOMPtr <nsIFile> summaryFile;
-      (void) GetSummaryFileLocation(folderPath, getter_AddRefs(summaryFile));
-
-      if (NS_SUCCEEDED(rv))
-        rv = (msgDatabase->m_mdbStore) ? msgDatabase->InitExistingDB() : NS_ERROR_FAILURE;
-      if (NS_SUCCEEDED(rv))
-        rv = msgDatabase->CheckForErrors(rv, false, this, summaryFile);
-
-      FinishDBOpen(msgDatabase->m_folder, msgDatabase);
-      break;
-    }
-  }
-  while (PR_IntervalToMilliseconds(PR_IntervalNow() - startTime) <= aTimeHint);
-  *_retval = !msgDatabase->m_thumb;
-  return rv;
+  // Summary files load synchronously.
+  *_retval = true;
+  return NS_OK;
 }
 
 /**
@@ -293,16 +248,14 @@ void nsMsgDBService::FinishDBOpen(nsIMsgFolder *aFolder, nsMsgDatabase *aMsgDB)
   uint32_t folderFlags;
   aFolder->GetFlags(&folderFlags);
 
-  if (! (folderFlags & nsMsgFolderFlags::Virtual) &&
-      aMsgDB->m_mdbAllMsgHeadersTable)
-  {
-    mdb_count numHdrsInTable = 0;
-    int32_t numMessages;
-    aMsgDB->m_mdbAllMsgHeadersTable->GetCount(aMsgDB->GetEnv(),
-                                              &numHdrsInTable);
+  if (!(folderFlags & nsMsgFolderFlags::Virtual) &&
+      aMsgDB->m_headers) {
+    uint32_t numHdrsInTable = aMsgDB->m_headers->GetCount();
+    int32_t numMessages = 0;
     aMsgDB->m_dbFolderInfo->GetNumMessages(&numMessages);
-    if (numMessages != (int32_t) numHdrsInTable)
+    if (numMessages != (int32_t) numHdrsInTable) {
       aMsgDB->SyncCounts();
+    }
   }
   HookupPendingListeners(aMsgDB, aFolder);
   aMsgDB->RememberLastUseTime();
@@ -316,10 +269,8 @@ nsMsgDatabase* nsMsgDBService::FindInCache(nsIFile *dbName)
   for (uint32_t i = 0; i < m_dbCache.Length(); i++)
   {
     nsMsgDatabase* pMessageDB = m_dbCache[i];
-    if (pMessageDB->MatchDbName(dbName))
-    {
-      if (pMessageDB->m_mdbStore)  // don't return db without store
-      {
+    if (pMessageDB->MatchDbName(dbName)) {
+      if (pMessageDB->m_summaryLoaded) {
         NS_ADDREF(pMessageDB);
         return pMessageDB;
       }
@@ -631,7 +582,6 @@ void nsMsgDatabase::ClearCachedObjects(bool dbGoingAway)
     ClearUseHdrCache();
     ClearThreads();
   }
-  m_thumb = nullptr;
 }
 
 nsresult nsMsgDatabase::ClearHdrCache(bool reInit)
@@ -751,12 +701,12 @@ nsMsgDatabase::ClearEntry(PLDHashTable* aTable, PLDHashEntryHdr* aEntry)
 
 nsresult nsMsgDatabase::AddHdrToUseCache(nsIMsgDBHdr *hdr, nsMsgKey key)
 {
-  if (!m_headersInUse)
-  {
-    mdb_count numHdrs = MSG_HASH_SIZE;
-    if (m_mdbAllMsgHeadersTable)
-      m_mdbAllMsgHeadersTable->GetCount(GetEnv(), &numHdrs);
-    m_headersInUse = new PLDHashTable(&gMsgDBHashTableOps, sizeof(struct MsgHdrHashElement), std::max((mdb_count)MSG_HASH_SIZE, numHdrs));
+  if (!m_headersInUse) {
+    uint32_t numHdrs = MSG_HASH_SIZE;
+    if (m_headers) {
+      numHdrs = m_headers->GetCount();
+    }
+    m_headersInUse = new PLDHashTable(&gMsgDBHashTableOps, sizeof(struct MsgHdrHashElement), std::max<uint32_t>(MSG_HASH_SIZE, numHdrs));
   }
   if (m_headersInUse)
   {
@@ -782,16 +732,15 @@ nsresult nsMsgDatabase::ClearUseHdrCache()
 {
   if (m_headersInUse)
   {
-    // clear mdb row pointers of any headers still in use, because the
+    // Clear entry pointers of any headers still in use, because the
     // underlying db is going away.
     for (auto iter = m_headersInUse->Iter(); !iter.Done(); iter.Next()) {
       auto element = static_cast<const MsgHdrHashElement*>(iter.Get());
       if (element && element->mHdr) {
         nsMsgHdr* msgHdr = static_cast<nsMsgHdr*>(element->mHdr);  // closed system, so this is ok
-        // clear out m_mdbRow member variable - the db is going away, which means that this member
-        // variable might very well point to a mork db that is gone.
-        NS_IF_RELEASE(msgHdr->m_mdbRow);
-    //    NS_IF_RELEASE(msgHdr->m_mdb);
+        // Clear out m_entry member variable - the db is going away.
+        msgHdr->ReleaseEntry();
+    //    NS_IF_RELEASE(msgHdr->m_summary);
       }
     }
     delete m_headersInUse;
@@ -814,24 +763,22 @@ nsresult nsMsgDatabase::RemoveHdrFromUseCache(nsIMsgDBHdr *hdr, nsMsgKey key)
 
 
 nsresult
-nsMsgDatabase::CreateMsgHdr(nsIMdbRow* hdrRow, nsMsgKey key, nsIMsgDBHdr* *result)
+nsMsgDatabase::CreateMsgHdr(SummaryEntry* hdrRow, nsMsgKey key, nsIMsgDBHdr** result)
 {
   NS_ENSURE_ARG_POINTER(hdrRow);
   NS_ENSURE_ARG_POINTER(result);
 
   nsresult rv = GetHdrFromUseCache(key, result);
-  if (NS_SUCCEEDED(rv) && *result)
-  {
-    hdrRow->Release();
+  if (NS_SUCCEEDED(rv) && *result) {
     return rv;
   }
 
   nsMsgHdr *msgHdr = new nsMsgHdr(this, hdrRow);
-  if(!msgHdr)
+  if (!msgHdr) {
     return NS_ERROR_OUT_OF_MEMORY;
+  }
   msgHdr->SetMessageKey(key);
-  // don't need to addref here; GetHdrFromUseCache addrefs.
-  *result = msgHdr;
+  NS_ADDREF(*result = msgHdr);
 
   AddHdrToCache(msgHdr, key);
 
@@ -980,14 +927,8 @@ void nsMsgDBService::DumpCache()
 size_t nsMsgDatabase::SizeOfExcludingThis(mozilla::MallocSizeOf aMallocSizeOf) const
 {
   size_t totalSize = 0;
-  if (m_dbFolderInfo)
+  if (m_dbFolderInfo) {
     totalSize += m_dbFolderInfo->SizeOfExcludingThis(aMallocSizeOf);
-  if (m_mdbEnv)
-  {
-    nsIMdbHeap *morkHeap = nullptr;
-    m_mdbEnv->GetHeap(&morkHeap);
-    if (morkHeap)
-      totalSize += morkHeap->GetUsedSize();
   }
   totalSize += m_newSet.ShallowSizeOfExcludingThis(aMallocSizeOf);
   totalSize += m_ChangeListeners.ShallowSizeOfExcludingThis(aMallocSizeOf);
@@ -1077,47 +1018,17 @@ NS_IMPL_ISUPPORTS(MsgDBReporter, nsIMemoryReporter)
 nsMsgDatabase::nsMsgDatabase()
         : m_dbFolderInfo(nullptr),
         m_nextPseudoMsgKey(kFirstPseudoKey),
-        m_mdbEnv(nullptr), m_mdbStore(nullptr),
-        m_mdbAllMsgHeadersTable(nullptr), m_mdbAllThreadsTable(nullptr),
+        m_summaryLoaded(false),
         m_create(false),
         m_leaveInvalidDB(false),
         m_dbName(""),
-        m_mdbTokensInitialized(false),
-        m_hdrRowScopeToken(0),
-        m_hdrTableKindToken(0),
-        m_threadTableKindToken(0),
-        m_subjectColumnToken(0),
-        m_senderColumnToken(0),
-        m_messageIdColumnToken(0),
-        m_referencesColumnToken(0),
-        m_recipientsColumnToken(0),
-        m_dateColumnToken(0),
-        m_messageSizeColumnToken(0),
-        m_flagsColumnToken(0),
-        m_priorityColumnToken(0),
-        m_labelColumnToken(0),
-        m_statusOffsetColumnToken(0),
-        m_numLinesColumnToken(0),
-        m_ccListColumnToken(0),
-        m_bccListColumnToken(0),
-        m_threadFlagsColumnToken(0),
-        m_threadIdColumnToken(0),
-        m_threadChildrenColumnToken(0),
-        m_threadUnreadChildrenColumnToken(0),
-        m_messageThreadIdColumnToken(0),
-        m_threadSubjectColumnToken(0),
-        m_messageCharSetColumnToken(0),
-        m_threadParentColumnToken(0),
-        m_threadRootKeyColumnToken(0),
-        m_threadNewestMsgDateColumnToken(0),
-        m_offlineMsgOffsetColumnToken(0),
-        m_offlineMessageSizeColumnToken(0),
         m_headersInUse(nullptr),
         m_cachedHeaders(nullptr),
         m_bCacheHeaders(true),
         m_cachedThreadId(nsMsgKey_None),
         m_msgReferences(nullptr),
-        m_cacheSize(kMaxHdrsInCache)
+        m_cacheSize(kMaxHdrsInCache),
+        m_summaryDirty(false)
 {
   mMemReporter = new mozilla::mailnews::MsgDBReporter(this);
   mozilla::RegisterWeakMemoryReporter(mMemReporter);
@@ -1125,15 +1036,18 @@ nsMsgDatabase::nsMsgDatabase()
 
 nsMsgDatabase::~nsMsgDatabase()
 {
+  CancelFlushTimer();
+  if (m_summaryDirty && m_summaryLoaded) {
+    m_summaryDirty = false;
+    SaveToSummaryFile();
+  }
   mozilla::UnregisterWeakMemoryReporter(mMemReporter);
-  //  Close(FALSE);  // better have already been closed.
   ClearCachedObjects(true);
   ClearEnumerators();
   delete m_cachedHeaders;
   delete m_headersInUse;
 
-  if (m_msgReferences)
-  {
+  if (m_msgReferences) {
     delete m_msgReferences;
     m_msgReferences = nullptr;
   }
@@ -1142,45 +1056,24 @@ nsMsgDatabase::~nsMsgDatabase()
     (const char*)m_dbName.get()));
 
   nsCOMPtr<nsIMsgDBService> serv(do_GetService(NS_MSGDB_SERVICE_CONTRACTID));
-  if (serv)
+  if (serv) {
     static_cast<nsMsgDBService*>(serv.get())->RemoveFromCache(this);
+  }
 
-  // if the db folder info refers to the mdb db, we must clear it because
-  // the reference will be a dangling one soon.
-  if (m_dbFolderInfo)
+  if (m_dbFolderInfo) {
     m_dbFolderInfo->ReleaseExternalReferences();
+  }
 
   NS_IF_RELEASE(m_dbFolderInfo);
-  if (m_mdbAllMsgHeadersTable)
-    m_mdbAllMsgHeadersTable->Release();
-
-  if (m_mdbAllThreadsTable)
-    m_mdbAllThreadsTable->Release();
-
-  if (m_mdbStore)
-    m_mdbStore->Release();
-
-  if (m_mdbEnv)
-  {
-    m_mdbEnv->Release(); //??? is this right?
-    m_mdbEnv = nullptr;
-  }
+  m_headers = nullptr;
+  m_threadsList = nullptr;
+  m_threadEntries.Clear();
+  m_cachedSearches.Clear();
+  m_summaryLoaded = false;
   m_ChangeListeners.Clear();
 }
 
 NS_IMPL_ISUPPORTS(nsMsgDatabase, nsIMsgDatabase, nsIDBChangeAnnouncer)
-
-void nsMsgDatabase::GetMDBFactory(nsIMdbFactory ** aMdbFactory)
-{
-  if (!mMdbFactory)
-  {
-    nsresult rv;
-    nsCOMPtr <nsIMdbFactoryService> mdbFactoryService = do_GetService(NS_MORK_CONTRACTID, &rv);
-    if (NS_SUCCEEDED(rv) && mdbFactoryService)
-      mdbFactoryService->GetMdbFactory(getter_AddRefs(mMdbFactory));
-  }
-  NS_IF_ADDREF(*aMdbFactory = mMdbFactory);
-}
 
 // aLeaveInvalidDB: true if caller wants back a db even out of date.
 // If so, they'll extract out the interesting info from the db, close it,
@@ -1204,7 +1097,7 @@ nsresult nsMsgDatabase::OpenInternal(nsMsgDBService *aDBService,
     this, aLeaveInvalidDB ? "TRUE":"FALSE"));
 
 
-  nsresult rv = OpenMDB(summaryFilePath.get(), aCreate, sync);
+  nsresult rv = OpenSummary(summaryFilePath.get(), aCreate, sync);
   if (NS_FAILED(rv))
     MOZ_LOG(DBLog, LogLevel::Info, ("error opening db %lx", rv));
 
@@ -1317,172 +1210,226 @@ nsresult nsMsgDatabase::CheckForErrors(nsresult err, bool sync,
 }
 
 /**
- * Open the MDB database synchronously or async based on sync argument.
- * If successful, this routine will set up the m_mdbStore and m_mdbEnv of
- * the database object so other database calls can work.
+ * Open the summary database synchronously or async based on sync argument.
+ * If successful, this routine loads or creates the summary file.
  */
-nsresult nsMsgDatabase::OpenMDB(const char *dbName, bool create, bool sync)
+nsresult nsMsgDatabase::OpenSummary(const char *dbName, bool create, bool sync)
 {
-  nsresult ret = NS_OK;
-  nsCOMPtr<nsIMdbFactory> mdbFactory;
-  GetMDBFactory(getter_AddRefs(mdbFactory));
-  if (mdbFactory)
-  {
-    ret = mdbFactory->MakeEnv(NULL, &m_mdbEnv);
-    if (NS_SUCCEEDED(ret))
-    {
-      nsIMdbHeap* dbHeap = nullptr;
-
-      if (m_mdbEnv)
-        m_mdbEnv->SetAutoClear(true);
-      m_dbName = dbName;
-      bool exists = false;
-      nsCOMPtr<nsIFile> dbFile = do_CreateInstance(NS_LOCAL_FILE_CONTRACTID, &ret);
-      if (NS_SUCCEEDED(ret) && dbFile) {
-        ret = dbFile->InitWithNativePath(m_dbName);
-        if (NS_SUCCEEDED(ret))
-          ret = dbFile->Exists(&exists);
-      }
-      if (!exists)
-      {
-        ret = NS_MSG_ERROR_FOLDER_SUMMARY_MISSING;
-      }
-      // If m_thumb is set, we're asynchronously opening the db already.
-      else if (!m_thumb) 
-      {
-        mdbOpenPolicy inOpenPolicy;
-        mdb_bool  canOpen;
-        mdbYarn    outFormatVersion;
-
-        nsIMdbFile* oldFile = nullptr;
-        ret = mdbFactory->OpenOldFile(m_mdbEnv, dbHeap, dbName,
-                                      mdbBool_kFalse, // not readonly, we want modifiable
-                                      &oldFile);
-        if (oldFile)
-        {
-          if (NS_SUCCEEDED(ret))
-          {
-            ret = mdbFactory->CanOpenFilePort(m_mdbEnv, oldFile, // the file to investigate
-              &canOpen, &outFormatVersion);
-            if (NS_SUCCEEDED(ret) && canOpen)
-            {
-              inOpenPolicy.mOpenPolicy_ScopePlan.mScopeStringSet_Count = 0;
-              inOpenPolicy.mOpenPolicy_MinMemory = 0;
-              inOpenPolicy.mOpenPolicy_MaxLazy = 0;
-
-              ret = mdbFactory->OpenFileStore(m_mdbEnv, dbHeap,
-                oldFile, &inOpenPolicy, getter_AddRefs(m_thumb));
-            }
-            else
-              ret = NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
-          }
-          NS_RELEASE(oldFile); // always release our file ref, store has own
-        }
-      }
-      if (NS_SUCCEEDED(ret) && m_thumb && sync)
-      {
-        mdb_count outTotal;    // total somethings to do in operation
-        mdb_count outCurrent;  // subportion of total completed so far
-        mdb_bool outDone = false;      // is operation finished?
-        mdb_bool outBroken;     // is operation irreparably dead and broken?
-        do
-        {
-          ret = m_thumb->DoMore(m_mdbEnv, &outTotal, &outCurrent, &outDone, &outBroken);
-          if (NS_FAILED(ret))
-          {// mork isn't really doing NS errors yet.
-            outDone = true;
-            break;
-          }
-        }
-        while (NS_SUCCEEDED(ret) && !outBroken && !outDone);
-        //        m_mdbEnv->ClearErrors(); // ### temporary...
-        // only 0 is a non-error return.
-        if (NS_SUCCEEDED(ret) && outDone)
-        {
-          ret = mdbFactory->ThumbToOpenStore(m_mdbEnv, m_thumb, &m_mdbStore);
-          if (NS_SUCCEEDED(ret))
-            ret = (m_mdbStore) ? InitExistingDB() : NS_ERROR_FAILURE;
-        }
-#ifdef DEBUG_bienvenu1
-        DumpContents();
-#endif
-        m_thumb = nullptr;
-      }
-      else if (create)  // ### need error code saying why open file store failed
-      {
-        nsIMdbFile* newFile = 0;
-        ret = mdbFactory->CreateNewFile(m_mdbEnv, dbHeap, dbName, &newFile);
-        if (NS_FAILED(ret))
-          ret = NS_ERROR_FILE_TARGET_DOES_NOT_EXIST;
-        if ( newFile )
-        {
-          if (NS_SUCCEEDED(ret))
-          {
-            mdbOpenPolicy inOpenPolicy;
-
-            inOpenPolicy.mOpenPolicy_ScopePlan.mScopeStringSet_Count = 0;
-            inOpenPolicy.mOpenPolicy_MinMemory = 0;
-            inOpenPolicy.mOpenPolicy_MaxLazy = 0;
-
-            ret = mdbFactory->CreateNewFileStore(m_mdbEnv, dbHeap,
-              newFile, &inOpenPolicy, &m_mdbStore);
-            if (NS_SUCCEEDED(ret))
-              ret = (m_mdbStore) ? InitNewDB() : NS_ERROR_FAILURE;
-          }
-          NS_RELEASE(newFile); // always release our file ref, store has own
-        }
-      }
+  m_dbName = dbName;
+  nsresult rv = NS_OK;
+  bool exists = false;
+  nsCOMPtr<nsIFile> dbFile = do_CreateInstance(NS_LOCAL_FILE_CONTRACTID, &rv);
+  if (NS_SUCCEEDED(rv) && dbFile) {
+    rv = dbFile->InitWithNativePath(m_dbName);
+    if (NS_SUCCEEDED(rv)) {
+      rv = dbFile->Exists(&exists);
     }
   }
-#ifdef DEBUG_David_Bienvenu
-//  NS_ASSERTION(NS_SUCCEEDED(ret), "failed opening mdb");
-#endif
-  return ret;
+  if (!exists) {
+    if (create) {
+      return InitNewDB();
+    }
+    return NS_MSG_ERROR_FOLDER_SUMMARY_MISSING;
+  }
+
+  rv = LoadFromSummaryFile(dbFile);
+  if (NS_FAILED(rv)) {
+    if (create) {
+      return InitNewDB();
+    }
+    return rv;
+  }
+  return InitExistingDB();
 }
 
-nsresult nsMsgDatabase::CloseMDB(bool commit)
+nsresult nsMsgDatabase::LoadFromSummaryFile(nsIFile *aFile)
 {
-  if (commit)
-    Commit(nsMsgDBCommitType::kSessionCommit);
-  return(NS_OK);
+  m_headers = new SummaryList();
+  m_threadsList = new SummaryList();
+  m_threadEntries.Clear();
+
+  SummaryHeader h;
+  SummaryPropertyBag folderInfoProps;
+  nsresult rv = SummaryFile::ReadFile(
+    aFile, h, folderInfoProps, m_headers, m_threadsList, m_threadEntries);
+  if (NS_FAILED(rv)) {
+    return rv;
+  }
+
+  if (!m_dbFolderInfo) {
+    m_dbFolderInfo = new nsDBFolderInfo(this);
+    NS_ADDREF(m_dbFolderInfo);
+  }
+  m_dbFolderInfo->InitFromExistingDB();
+  SummaryEntry *fiRow = m_dbFolderInfo->GetEntry();
+  if (fiRow) {
+    fiRow->Props().CopyFrom(folderInfoProps);
+    fiRow->Props().SetInt64("folderSize", static_cast<int64_t>(h.mFolderSize));
+    fiRow->Props().SetUInt32("folderDate", static_cast<uint32_t>(h.mFolderDate));
+    fiRow->Props().SetInt32("numMsgs", static_cast<int32_t>(h.mNumMsgs));
+    fiRow->Props().SetInt32("numNewMsgs", static_cast<int32_t>(h.mNumUnreadMsgs));
+    fiRow->Props().SetInt32("totPendingMsgs", static_cast<int32_t>(h.mPendingMsgs));
+    fiRow->Props().SetInt32("unreadPendingMsgs", static_cast<int32_t>(h.mPendingUnreadMsgs));
+    fiRow->Props().SetInt64("expungedBytes", static_cast<int64_t>(h.mDeletedBytes));
+    fiRow->Props().SetUInt32("flags", h.mFolderFlags);
+    fiRow->Props().SetUInt32("highWaterKey", h.mHighWaterKey);
+    fiRow->Props().SetInt32("UIDValidity", h.mImapUidValidity);
+    fiRow->Props().SetUInt32("expiredMark", h.mExpiredMark);
+    if (h.mHierDelim != 0) {
+      fiRow->Props().SetUInt32("hierDelim", static_cast<uint32_t>(h.mHierDelim));
+    }
+    m_dbFolderInfo->LoadMemberVariables();
+    m_dbFolderInfo->SetIMAPHierarchySeparator(h.mHierDelim);
+  }
+
+  LoadOfflineOps();
+
+  m_summaryLoaded = true;
+  return NS_OK;
+}
+
+nsresult nsMsgDatabase::SaveToSummaryFile()
+{
+  if (!m_summaryLoaded || m_dbName.IsEmpty()) {
+    return NS_OK;
+  }
+
+  nsresult rv = NS_OK;
+  nsCOMPtr<nsIFile> dbFile = do_CreateInstance(NS_LOCAL_FILE_CONTRACTID, &rv);
+  NS_ENSURE_SUCCESS(rv, rv);
+  rv = dbFile->InitWithNativePath(m_dbName);
+  NS_ENSURE_SUCCESS(rv, rv);
+
+  SummaryHeader h;
+  SummaryPropertyBag folderInfoProps;
+  if (m_dbFolderInfo) {
+    int64_t folderSize = 0;
+    int64_t expungedBytes = 0;
+    uint32_t folderDate = 0;
+    int32_t numMsgs = 0;
+    int32_t numUnread = 0;
+    int32_t pendingMsgs = 0;
+    int32_t pendingUnread = 0;
+    int32_t flags = 0;
+    nsMsgKey highWater = 0;
+    int32_t uidValidity = 0;
+    nsMsgKey expiredMark = 0;
+    m_dbFolderInfo->GetFolderSize(&folderSize);
+    m_dbFolderInfo->GetExpungedBytes(&expungedBytes);
+    m_dbFolderInfo->GetFolderDate(&folderDate);
+    m_dbFolderInfo->GetNumMessages(&numMsgs);
+    m_dbFolderInfo->GetNumUnreadMessages(&numUnread);
+    m_dbFolderInfo->GetImapTotalPendingMessages(&pendingMsgs);
+    m_dbFolderInfo->GetImapUnreadPendingMessages(&pendingUnread);
+    m_dbFolderInfo->GetFlags(&flags);
+    m_dbFolderInfo->GetHighWater(&highWater);
+    m_dbFolderInfo->GetImapUidValidity(&uidValidity);
+    m_dbFolderInfo->GetExpiredMark(&expiredMark);
+
+    h.mFolderSize = static_cast<uint64_t>(folderSize > 0 ? folderSize : 0);
+    h.mFolderDate = static_cast<uint64_t>(folderDate);
+    h.mNumMsgs = static_cast<uint32_t>(numMsgs > 0 ? numMsgs : 0);
+    h.mNumUnreadMsgs = static_cast<uint32_t>(numUnread > 0 ? numUnread : 0);
+    h.mPendingMsgs = static_cast<uint32_t>(pendingMsgs > 0 ? pendingMsgs : 0);
+    h.mPendingUnreadMsgs = static_cast<uint32_t>(pendingUnread > 0 ? pendingUnread : 0);
+    h.mDeletedBytes = static_cast<uint64_t>(expungedBytes > 0 ? expungedBytes : 0);
+    h.mFolderFlags = static_cast<uint32_t>(flags);
+    h.mHighWaterKey = highWater;
+    h.mImapUidValidity = uidValidity;
+    h.mExpiredMark = expiredMark;
+    h.mHierDelim = m_dbFolderInfo->GetIMAPHierarchySeparator();
+
+    SummaryEntry *fiRow = m_dbFolderInfo->GetEntry();
+    if (fiRow) {
+      folderInfoProps.CopyFrom(fiRow->Props());
+      // These live authoritatively in SummaryHeader.
+      folderInfoProps.Remove("folderSize");
+      folderInfoProps.Remove("folderDate");
+      folderInfoProps.Remove("numMsgs");
+      folderInfoProps.Remove("numNewMsgs");
+      folderInfoProps.Remove("totPendingMsgs");
+      folderInfoProps.Remove("unreadPendingMsgs");
+      folderInfoProps.Remove("expungedBytes");
+      folderInfoProps.Remove("flags");
+      folderInfoProps.Remove("highWaterKey");
+      folderInfoProps.Remove("UIDValidity");
+      folderInfoProps.Remove("expiredMark");
+      folderInfoProps.Remove("hierDelim");
+    }
+  }
+
+  SaveOfflineOps();
+
+  return SummaryFile::WriteFile(
+    dbFile, h, folderInfoProps, m_headers, m_threadEntries);
+}
+
+SummaryEntry* nsMsgDatabase::FindRowByProp(const char *aPropName, const nsACString &aValue)
+{
+  if (!m_headers || !aPropName || aValue.IsEmpty()) {
+    return nullptr;
+  }
+  const bool isMsgId = (strcmp(aPropName, "message-id") == 0);
+  const bool isSubject = (strcmp(aPropName, "subject") == 0);
+  uint32_t count = m_headers->GetCount();
+  for (uint32_t i = 0; i < count; i++) {
+    SummaryEntry *entry = m_headers->GetAt(i);
+    if (!entry) {
+      continue;
+    }
+    if (isMsgId) {
+      if (entry->mMessageId.Equals(aValue)) {
+        return entry;
+      }
+      continue;
+    }
+    if (isSubject) {
+      if (entry->mSubject.Equals(aValue)) {
+        return entry;
+      }
+      continue;
+    }
+    nsCString val;
+    if (NS_SUCCEEDED(entry->Props().GetString(aPropName, val)) && val.Equals(aValue)) {
+      return entry;
+    }
+  }
+  return nullptr;
+}
+
+nsresult nsMsgDatabase::CloseSummary(bool commit)
+{
+  CancelFlushTimer();
+  if (commit && m_summaryDirty) {
+    m_summaryDirty = false;
+    return SaveToSummaryFile();
+  }
+  return NS_OK;
 }
 
 
-// force the database to close - this'll flush out anybody holding onto
-// a database without having a listener!
-// This is evil in the com world, but there are times we need to delete the file.
 NS_IMETHODIMP nsMsgDatabase::ForceClosed()
 {
-  nsresult  err = NS_OK;
+  nsresult err = NS_OK;
 
-  // make sure someone has a reference so object won't get deleted out from under us.
   AddRef();
+  CancelFlushTimer();
+  err = CloseSummary(true);
   NotifyAnnouncerGoingAway();
-  // make sure dbFolderInfo isn't holding onto mork stuff because mork db is going away
-  if (m_dbFolderInfo)
+  if (m_dbFolderInfo) {
     m_dbFolderInfo->ReleaseExternalReferences();
+  }
   NS_IF_RELEASE(m_dbFolderInfo);
 
-  err = CloseMDB(true);  // Backup DB will try to recover info, so commit
+  m_summaryDirty = false;
   ClearCachedObjects(true);
   ClearEnumerators();
-if (m_mdbAllMsgHeadersTable)
-  {
-    m_mdbAllMsgHeadersTable->Release();
-    m_mdbAllMsgHeadersTable = nullptr;
-  }
-  if (m_mdbAllThreadsTable)
-  {
-    m_mdbAllThreadsTable->Release();
-    m_mdbAllThreadsTable = nullptr;
-  }
-  if (m_mdbStore)
-  {
-    m_mdbStore->Release();
-    m_mdbStore = nullptr;
-  }
+  m_headers = nullptr;
+  m_threadsList = nullptr;
+  m_threadEntries.Clear();
+  m_cachedSearches.Clear();
+  m_summaryLoaded = false;
 
-  // better not be any listeners, because we're going away.
   NS_ASSERTION(m_ChangeListeners.IsEmpty(), "shouldn't have any listeners left");
 
   Release();
@@ -1507,416 +1454,179 @@ NS_IMETHODIMP nsMsgDatabase::GetFolder(nsIMsgFolder **aFolder)
   return NS_OK;
 }
 
+static constexpr uint32_t kSummaryFlushDelayMs = 30 * 1000; // seconds
+
+void nsMsgDatabase::CancelFlushTimer()
+{
+  if (m_flushTimer) {
+    m_flushTimer->Cancel();
+    m_flushTimer = nullptr;
+  }
+}
+
+/** Flush a dirty summary file after the coalesce delay has elapsed.
+    There is at most one pending timer per database; it is cleared before
+    writing so a Commit() during the write can arm a fresh one without
+    losing the dirty mark.
+  */
+// static
+void nsMsgDatabase::FlushTimerCallback(nsITimer* aTimer, void* aClosure)
+{
+  nsMsgDatabase* db = static_cast<nsMsgDatabase*>(aClosure);
+  if (!db) {
+    return;
+  }
+  // Do this first, so that if Commit() is called while writing the summary
+  // file below, the newly dirtied state doesn't get lost.
+  db->m_flushTimer = nullptr;
+  if (db->m_summaryDirty && db->m_summaryLoaded) {
+    db->m_summaryDirty = false;
+    db->SaveToSummaryFile();
+  }
+}
+
 NS_IMETHODIMP nsMsgDatabase::Commit(nsMsgDBCommit commitType)
 {
-  nsresult  err = NS_OK;
-  nsCOMPtr<nsIMdbThumb> commitThumb;
-
   RememberLastUseTime();
-  if (commitType == nsMsgDBCommitType::kLargeCommit || commitType == nsMsgDBCommitType::kSessionCommit)
-  {
-    mdb_percent outActualWaste = 0;
-    mdb_bool outShould;
-    if (m_mdbStore) {
-      err = m_mdbStore->ShouldCompress(GetEnv(), 30, &outActualWaste, &outShould);
-      if (NS_SUCCEEDED(err) && outShould)
-        commitType = nsMsgDBCommitType::kCompressCommit;
-    }
-  }
-  //  commitType = nsMsgDBCommitType::kCompressCommit;  // ### until incremental writing works.
-
-  if (m_mdbStore)
-  {
-    switch (commitType)
-    {
-    case nsMsgDBCommitType::kLargeCommit:
-      err = m_mdbStore->LargeCommit(GetEnv(), getter_AddRefs(commitThumb));
-      break;
-    case nsMsgDBCommitType::kSessionCommit:
-      err = m_mdbStore->SessionCommit(GetEnv(), getter_AddRefs(commitThumb));
-      break;
-    case nsMsgDBCommitType::kCompressCommit:
-      err = m_mdbStore->CompressCommit(GetEnv(), getter_AddRefs(commitThumb));
-      break;
-    }
-  }
-  if (commitThumb)
-  {
-    mdb_count outTotal = 0;    // total somethings to do in operation
-    mdb_count outCurrent = 0;  // subportion of total completed so far
-    mdb_bool outDone = false;      // is operation finished?
-    mdb_bool outBroken = false;     // is operation irreparably dead and broken?
-    while (!outDone && !outBroken && NS_SUCCEEDED(err))
-    {
-      err = commitThumb->DoMore(GetEnv(), &outTotal, &outCurrent, &outDone, &outBroken);
-    }
-
-  }
-  // ### do something with error, but clear it now because mork errors out on commits.
-  if (GetEnv())
-    GetEnv()->ClearErrors();
-
-  nsresult rv;
-  nsCOMPtr<nsIMsgAccountManager> accountManager =
-    do_GetService(NS_MSGACCOUNTMANAGER_CONTRACTID, &rv);
-  if (NS_SUCCEEDED(rv) && accountManager)
-  {
-    nsCOMPtr<nsIMsgFolderCache> folderCache;
-
-    rv = accountManager->GetFolderCache(getter_AddRefs(folderCache));
-    if (NS_SUCCEEDED(rv) && folderCache)
-    {
-      nsCOMPtr <nsIMsgFolderCacheElement> cacheElement;
-      rv = folderCache->GetCacheElement(m_dbName, false, getter_AddRefs(cacheElement));
-      if (NS_SUCCEEDED(rv) && cacheElement && m_dbFolderInfo)
-      {
-        int32_t totalMessages, unreadMessages, pendingMessages, pendingUnreadMessages;
-
-        m_dbFolderInfo->GetNumMessages(&totalMessages);
-        m_dbFolderInfo->GetNumUnreadMessages(&unreadMessages);
-        m_dbFolderInfo->GetImapUnreadPendingMessages(&pendingUnreadMessages);
-        m_dbFolderInfo->GetImapTotalPendingMessages(&pendingMessages);
-        cacheElement->SetInt32Property("totalMsgs", totalMessages);
-        cacheElement->SetInt32Property("totalUnreadMsgs", unreadMessages);
-        cacheElement->SetInt32Property("pendingMsgs", pendingMessages);
-        cacheElement->SetInt32Property("pendingUnreadMsgs", pendingUnreadMessages);
-        folderCache->Commit(false);
+  if (commitType != nsMsgDBCommitType::kCompressCommit && m_summaryLoaded) {
+    // Batch rapid per-message commits (e.g., IMAP offline downloads and
+    // WriteToFolderCache's kSessionCommit calls) into a single atomic rewrite,
+    // instead of thrashing the disk on every header.
+    m_summaryDirty = true;
+    if (!m_flushTimer) {
+      m_flushTimer = do_CreateInstance(NS_TIMER_CONTRACTID);
+      if (m_flushTimer) {
+        m_flushTimer->InitWithNamedFuncCallback(
+          FlushTimerCallback, this, kSummaryFlushDelayMs,
+          nsITimer::TYPE_ONE_SHOT, "nsMsgDatabase::FlushTimerCallback");
+      } else {
+        m_summaryDirty = false;
+        return SaveToSummaryFile();
       }
     }
+    return NS_OK;
   }
-
-  return err;
+  CancelFlushTimer();
+  m_summaryDirty = false;
+  return SaveToSummaryFile();
 }
 
 NS_IMETHODIMP nsMsgDatabase::Close(bool forceCommit /* = TRUE */)
 {
-  return CloseMDB(forceCommit);
+  return CloseSummary(forceCommit);
 }
 
-const char *kMsgHdrsScope = "ns:msg:db:row:scope:msgs:all";  // scope for all headers table
-const char *kMsgHdrsTableKind = "ns:msg:db:table:kind:msgs";
 const char *kThreadTableKind = "ns:msg:db:table:kind:thread";
 const char *kThreadHdrsScope = "ns:msg:db:row:scope:threads:all"; // scope for all threads table
 const char *kAllThreadsTableKind = "ns:msg:db:table:kind:allthreads"; // kind for table of all threads
-const char *kSubjectColumnName = "subject";
-const char *kSenderColumnName = "sender";
-const char *kMessageIdColumnName = "message-id";
-const char *kReferencesColumnName = "references";
-const char *kRecipientsColumnName = "recipients";
-const char *kDateColumnName = "date";
-const char *kMessageSizeColumnName = "size";
-const char *kFlagsColumnName = "flags";
-const char *kPriorityColumnName = "priority";
-const char *kLabelColumnName = "label";
-const char *kStatusOffsetColumnName = "statusOfset";
-const char *kNumLinesColumnName = "numLines";
-const char *kCCListColumnName = "ccList";
-const char *kBCCListColumnName = "bccList";
-const char *kMessageThreadIdColumnName = "msgThreadId";
 const char *kThreadFlagsColumnName = "threadFlags";
 const char *kThreadIdColumnName = "threadId";
 const char *kThreadChildrenColumnName = "children";
 const char *kThreadUnreadChildrenColumnName = "unreadChildren";
 const char *kThreadSubjectColumnName = "threadSubject";
-const char *kMessageCharSetColumnName = "msgCharSet";
 const char *kThreadParentColumnName = "threadParent";
 const char *kThreadRootColumnName = "threadRoot";
 const char *kThreadNewestMsgDateColumnName = "threadNewestMsgDate";
-const char *kOfflineMsgOffsetColumnName = "msgOffset";
-const char *kOfflineMsgSizeColumnName = "offlineMsgSize";
-struct mdbOid gAllMsgHdrsTableOID;
-struct mdbOid gAllThreadsTableOID;
 const char *kFixedBadRefThreadingProp = "fixedBadRefThreading";
 
-// set up empty tables, dbFolderInfo, etc.
+// Set up empty tables and folder info for a new summary file.
 nsresult nsMsgDatabase::InitNewDB()
 {
-  nsresult err = NS_OK;
-
-  err = InitMDBInfo();
-  if (NS_SUCCEEDED(err))
-  {
-    nsDBFolderInfo *dbFolderInfo = new nsDBFolderInfo(this);
-    if (dbFolderInfo)
-    {
-      NS_ADDREF(dbFolderInfo);
-      err = dbFolderInfo->AddToNewMDB();
-      dbFolderInfo->SetVersion(GetCurVersion());
-      dbFolderInfo->SetBooleanProperty("forceReparse", false);
-      dbFolderInfo->SetBooleanProperty(kFixedBadRefThreadingProp, true);
-      nsIMdbStore *store = GetStore();
-      // create the unique table for the dbFolderInfo.
-      struct mdbOid allMsgHdrsTableOID;
-      struct mdbOid allThreadsTableOID;
-      if (!store)
-        return NS_ERROR_NULL_POINTER;
-
-      allMsgHdrsTableOID.mOid_Scope = m_hdrRowScopeToken;
-      allMsgHdrsTableOID.mOid_Id = kAllMsgHdrsTableKey;
-      allThreadsTableOID.mOid_Scope = m_threadRowScopeToken;
-      allThreadsTableOID.mOid_Id = kAllThreadsTableKey;
-
-      // TODO: check this error value?
-      (void) store->NewTableWithOid(GetEnv(), &allMsgHdrsTableOID, m_hdrTableKindToken,
-        false, nullptr, &m_mdbAllMsgHeadersTable);
-
-      // error here is not fatal.
-      (void) store->NewTableWithOid(GetEnv(), &allThreadsTableOID, m_allThreadsTableKindToken,
-        false, nullptr, &m_mdbAllThreadsTable);
-
-      m_dbFolderInfo = dbFolderInfo;
-
-    }
-    else
-      err = NS_ERROR_OUT_OF_MEMORY;
+  nsDBFolderInfo *dbFolderInfo = new nsDBFolderInfo(this);
+  if (!dbFolderInfo) {
+    return NS_ERROR_OUT_OF_MEMORY;
   }
-  return err;
-}
+  NS_ADDREF(dbFolderInfo);
+  dbFolderInfo->InitNew();
+  dbFolderInfo->SetVersion(GetCurVersion());
+  dbFolderInfo->SetBooleanProperty("forceReparse", false);
+  dbFolderInfo->SetBooleanProperty(kFixedBadRefThreadingProp, true);
 
-nsresult nsMsgDatabase::GetTableCreateIfMissing(const char *scope, const char *kind, nsIMdbTable **table,
-                                                mdb_token &scopeToken, mdb_token &kindToken)
-{
-  struct mdbOid tableOID;
+  m_headers = new SummaryList();
+  m_threadsList = new SummaryList();
+  m_threadEntries.Clear();
+  m_dbFolderInfo = dbFolderInfo;
 
-  if (!m_mdbStore)
-    return NS_ERROR_FAILURE;
-  (void) m_mdbStore->StringToToken(GetEnv(), scope, &scopeToken);
-  (void) m_mdbStore->StringToToken(GetEnv(), kind, &kindToken);
-  tableOID.mOid_Scope = scopeToken;
-  tableOID.mOid_Id = 1;
-
-  nsresult rv = m_mdbStore->GetTable(GetEnv(), &tableOID, table);
-  NS_ENSURE_SUCCESS(rv, NS_ERROR_FAILURE);
-
-  // create new all all offline ops table, if it doesn't exist.
-  if (NS_SUCCEEDED(rv) && !*table)
-  {
-    rv = m_mdbStore->NewTable(GetEnv(), scopeToken,kindToken,
-                              false, nullptr, table);
-    if (NS_FAILED(rv) || !*table)
-      rv = NS_ERROR_FAILURE;
-  }
-  NS_ASSERTION(NS_SUCCEEDED(rv), "couldn't create offline ops table");
-  return rv;
+  m_summaryLoaded = true;
+  return NS_OK;
 }
 
 nsresult nsMsgDatabase::InitExistingDB()
 {
   nsresult err = NS_OK;
-
-  err = InitMDBInfo();
-  if (NS_SUCCEEDED(err))
-  {
-    err = GetStore()->GetTable(GetEnv(), &gAllMsgHdrsTableOID, &m_mdbAllMsgHeadersTable);
-    if (NS_SUCCEEDED(err))
-    {
-      m_dbFolderInfo = new nsDBFolderInfo(this);
-      if (m_dbFolderInfo)
-      {
-        NS_ADDREF(m_dbFolderInfo);
-        err = m_dbFolderInfo->InitFromExistingDB();
-      }
-    }
-    else
-      err = NS_ERROR_FAILURE;
-
-    NS_ASSERTION(NS_SUCCEEDED(err), "failed initing existing db");
-    NS_ENSURE_SUCCESS(err, err);
-    // create new all msg hdrs table, if it doesn't exist.
-    if (NS_SUCCEEDED(err) && !m_mdbAllMsgHeadersTable)
-    {
-      struct mdbOid allMsgHdrsTableOID;
-      allMsgHdrsTableOID.mOid_Scope = m_hdrRowScopeToken;
-      allMsgHdrsTableOID.mOid_Id = kAllMsgHdrsTableKey;
-
-      nsresult mdberr = GetStore()->NewTableWithOid(GetEnv(), &allMsgHdrsTableOID, m_hdrTableKindToken,
-        false, nullptr, &m_mdbAllMsgHeadersTable);
-      if (NS_FAILED(mdberr) || !m_mdbAllMsgHeadersTable)
-        err = NS_ERROR_FAILURE;
-    }
-    struct mdbOid allThreadsTableOID;
-    allThreadsTableOID.mOid_Scope = m_threadRowScopeToken;
-    allThreadsTableOID.mOid_Id = kAllThreadsTableKey;
-    err = GetStore()->GetTable(GetEnv(), &gAllThreadsTableOID, &m_mdbAllThreadsTable);
-    if (!m_mdbAllThreadsTable)
-    {
-
-      nsresult mdberr = GetStore()->NewTableWithOid(GetEnv(), &allThreadsTableOID, m_allThreadsTableKindToken,
-        false, nullptr, &m_mdbAllThreadsTable);
-      if (NS_FAILED(mdberr) || !m_mdbAllThreadsTable)
-        err = NS_ERROR_FAILURE;
-    }
+  if (!m_headers) {
+    m_headers = new SummaryList();
   }
-  if (NS_SUCCEEDED(err) && m_dbFolderInfo)
-  {
-    bool fixedBadRefThreading;
+  if (!m_threadsList) {
+    m_threadsList = new SummaryList();
+  }
+  if (!m_dbFolderInfo) {
+    m_dbFolderInfo = new nsDBFolderInfo(this);
+    NS_ADDREF(m_dbFolderInfo);
+    err = m_dbFolderInfo->InitFromExistingDB();
+  }
+  if (NS_SUCCEEDED(err) && m_dbFolderInfo) {
+    bool fixedBadRefThreading = false;
     m_dbFolderInfo->GetBooleanProperty(kFixedBadRefThreadingProp, false, &fixedBadRefThreading);
-    if (!fixedBadRefThreading)
-    {
-      nsCOMPtr <nsISimpleEnumerator> enumerator;
+    if (!fixedBadRefThreading) {
+      nsCOMPtr<nsISimpleEnumerator> enumerator;
       err = EnumerateMessages(getter_AddRefs(enumerator));
-      if (NS_SUCCEEDED(err) && enumerator)
-      {
-        bool hasMore;
-
+      if (NS_SUCCEEDED(err) && enumerator) {
+        bool hasMore = false;
         while (NS_SUCCEEDED(err = enumerator->HasMoreElements(&hasMore)) &&
-               hasMore)
-        {
-          nsCOMPtr <nsISupports> supports;
+               hasMore) {
+          nsCOMPtr<nsISupports> supports;
           err = enumerator->GetNext(getter_AddRefs(supports));
           NS_ASSERTION(NS_SUCCEEDED(err), "nsMsgDBEnumerator broken");
-          nsCOMPtr <nsIMsgDBHdr> msgHdr = do_QueryInterface(supports);
-          if (msgHdr && NS_SUCCEEDED(err))
-          {
+          nsCOMPtr<nsIMsgDBHdr> msgHdr = do_QueryInterface(supports);
+          if (msgHdr && NS_SUCCEEDED(err)) {
             nsCString messageId;
             nsAutoCString firstReference;
             msgHdr->GetMessageId(getter_Copies(messageId));
             msgHdr->GetStringReference(0, firstReference);
-            if (messageId.Equals(firstReference))
-            {
+            if (messageId.Equals(firstReference)) {
               err = NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
               break;
             }
           }
         }
       }
-
       m_dbFolderInfo->SetBooleanProperty(kFixedBadRefThreadingProp, true);
     }
-
   }
   return err;
 }
 
-// initialize the various tokens and tables in our db's env
-nsresult nsMsgDatabase::InitMDBInfo()
-{
-  nsresult err = NS_OK;
-
-  if (!m_mdbTokensInitialized && GetStore())
-  {
-    m_mdbTokensInitialized = true;
-    err  = GetStore()->StringToToken(GetEnv(), kMsgHdrsScope, &m_hdrRowScopeToken);
-    if (NS_SUCCEEDED(err))
-    {
-      GetStore()->StringToToken(GetEnv(),  kSubjectColumnName, &m_subjectColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kSenderColumnName, &m_senderColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kMessageIdColumnName, &m_messageIdColumnToken);
-      // if we just store references as a string, we won't get any savings from the
-      // fact there's a lot of duplication. So we may want to break them up into
-      // multiple columns, r1, r2, etc.
-      GetStore()->StringToToken(GetEnv(),  kReferencesColumnName, &m_referencesColumnToken);
-      // similarly, recipients could be tokenized properties
-      GetStore()->StringToToken(GetEnv(),  kRecipientsColumnName, &m_recipientsColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kDateColumnName, &m_dateColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kMessageSizeColumnName, &m_messageSizeColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kFlagsColumnName, &m_flagsColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kPriorityColumnName, &m_priorityColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kLabelColumnName, &m_labelColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kStatusOffsetColumnName, &m_statusOffsetColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kNumLinesColumnName, &m_numLinesColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kCCListColumnName, &m_ccListColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kBCCListColumnName, &m_bccListColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kMessageThreadIdColumnName, &m_messageThreadIdColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kThreadIdColumnName, &m_threadIdColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kThreadFlagsColumnName, &m_threadFlagsColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kThreadNewestMsgDateColumnName, &m_threadNewestMsgDateColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kThreadChildrenColumnName, &m_threadChildrenColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kThreadUnreadChildrenColumnName, &m_threadUnreadChildrenColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kThreadSubjectColumnName, &m_threadSubjectColumnToken);
-      GetStore()->StringToToken(GetEnv(),  kMessageCharSetColumnName, &m_messageCharSetColumnToken);
-      err = GetStore()->StringToToken(GetEnv(), kMsgHdrsTableKind, &m_hdrTableKindToken);
-      if (NS_SUCCEEDED(err))
-        err = GetStore()->StringToToken(GetEnv(), kThreadTableKind, &m_threadTableKindToken);
-      err = GetStore()->StringToToken(GetEnv(), kAllThreadsTableKind, &m_allThreadsTableKindToken);
-      err  = GetStore()->StringToToken(GetEnv(), kThreadHdrsScope, &m_threadRowScopeToken);
-      err  = GetStore()->StringToToken(GetEnv(), kThreadParentColumnName, &m_threadParentColumnToken);
-      err  = GetStore()->StringToToken(GetEnv(), kThreadRootColumnName, &m_threadRootKeyColumnToken);
-      err = GetStore()->StringToToken(GetEnv(), kOfflineMsgOffsetColumnName, &m_offlineMsgOffsetColumnToken);
-      err = GetStore()->StringToToken(GetEnv(), kOfflineMsgSizeColumnName, &m_offlineMessageSizeColumnToken);
-
-      if (NS_SUCCEEDED(err))
-      {
-        // The table of all message hdrs will have table id 1.
-        gAllMsgHdrsTableOID.mOid_Scope = m_hdrRowScopeToken;
-        gAllMsgHdrsTableOID.mOid_Id = kAllMsgHdrsTableKey;
-        gAllThreadsTableOID.mOid_Scope = m_threadRowScopeToken;
-        gAllThreadsTableOID.mOid_Id = kAllThreadsTableKey;
-
-      }
-    }
-  }
-  return err;
-}
-
-// Returns if the db contains this key
+// Returns if the summary file contains this key.
 NS_IMETHODIMP nsMsgDatabase::ContainsKey(nsMsgKey key, bool *containsKey)
 {
-
-  nsresult  err = NS_OK;
-  mdb_bool  hasOid;
-  mdbOid    rowObjectId;
-
-  if (!containsKey || !m_mdbAllMsgHeadersTable)
+  if (!containsKey || !m_headers) {
     return NS_ERROR_NULL_POINTER;
-  *containsKey = false;
-
-  rowObjectId.mOid_Id = key;
-  rowObjectId.mOid_Scope = m_hdrRowScopeToken;
-  err = m_mdbAllMsgHeadersTable->HasOid(GetEnv(), &rowObjectId, &hasOid);
-  if(NS_SUCCEEDED(err))
-    *containsKey = hasOid;
-
-  return err;
+  }
+  *containsKey = m_headers->HasKey(key);
+  return NS_OK;
 }
 
-// get a message header for the given key. Caller must release()!
+// Get a message header for the given key. Caller must release().
 NS_IMETHODIMP nsMsgDatabase::GetMsgHdrForKey(nsMsgKey key, nsIMsgDBHdr **pmsgHdr)
 {
-  nsresult  err = NS_OK;
-  mdb_bool  hasOid;
-  mdbOid    rowObjectId;
-
-  // Because this may be called a lot, and we don't want gettimeofday() to show
-  // up in trace logs, we just remember the most recent time any db was used,
-  // which should be close enough for our purposes.
   m_lastUseTime = gLastUseTime;
 
-#ifdef DEBUG_bienvenu1
-  NS_ASSERTION(m_folder, "folder should be set");
-#endif
-
-  if (!pmsgHdr || !m_mdbAllMsgHeadersTable || !m_mdbStore)
+  if (!pmsgHdr || !m_headers) {
     return NS_ERROR_NULL_POINTER;
-
-  *pmsgHdr = NULL;
-  err = GetHdrFromUseCache(key, pmsgHdr);
-  if (NS_SUCCEEDED(err) && *pmsgHdr)
-    return err;
-
-  rowObjectId.mOid_Id = key;
-  rowObjectId.mOid_Scope = m_hdrRowScopeToken;
-  err = m_mdbAllMsgHeadersTable->HasOid(GetEnv(), &rowObjectId, &hasOid);
-  if (NS_SUCCEEDED(err) /* && hasOid */)
-  {
-    nsIMdbRow *hdrRow;
-    err = m_mdbStore->GetRow(GetEnv(), &rowObjectId, &hdrRow);
-
-    if (NS_SUCCEEDED(err))
-    {
-      if (!hdrRow)
-      {
-        err = NS_ERROR_NULL_POINTER;
-      }
-      else
-      {
-        //        NS_ASSERTION(hasOid, "we had oid, right?");
-        err = CreateMsgHdr(hdrRow,  key, pmsgHdr);
-      }
-    }
   }
 
-  return err;
+  *pmsgHdr = nullptr;
+  nsresult err = GetHdrFromUseCache(key, pmsgHdr);
+  if (NS_SUCCEEDED(err) && *pmsgHdr) {
+    return err;
+  }
+
+  SummaryEntry *hdrRow = m_headers->GetEntry(key);
+  if (!hdrRow) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  return CreateMsgHdr(hdrRow, key, pmsgHdr);
 }
 
 NS_IMETHODIMP nsMsgDatabase::StartBatch()
@@ -2076,16 +1786,16 @@ nsresult nsMsgDatabase::RemoveHeaderFromDB(nsMsgHdr *msgHdr)
   nsresult ret = NS_OK;
 
   RemoveHdrFromCache(msgHdr, nsMsgKey_None);
-  if (UseCorrectThreading())
+  if (UseCorrectThreading()) {
     RemoveMsgRefsFromHash(msgHdr);
-  nsIMdbRow* row = msgHdr->GetMDBRow();
-  if (row)
-  {
-    ret = m_mdbAllMsgHeadersTable->CutRow(GetEnv(), row);
-    row->CutAllColumns(GetEnv());
+  }
+  SummaryEntry* row = msgHdr->GetEntry();
+  if (row && m_headers) {
+    m_headers->Remove(row);
+    row->Clear();
   }
   msgHdr->ClearCachedValues();
-  return ret;
+  return NS_OK;
 }
 
 nsresult nsMsgDatabase::IsRead(nsMsgKey key, bool *pRead)
@@ -2816,7 +2526,7 @@ NS_IMETHODIMP nsMsgDatabase::GetFirstNew(nsMsgKey *result)
 ////////////////////////////////////////////////////////////////////////////////
 
 nsMsgDBEnumerator::nsMsgDBEnumerator(nsMsgDatabase* db,
-                                     nsIMdbTable *table,
+                                     SummaryList *table,
                                      nsMsgDBEnumeratorFilter filter,
                                      void* closure,
                                      bool iterateForwards)
@@ -2829,7 +2539,7 @@ nsMsgDBEnumerator::nsMsgDBEnumerator(nsMsgDatabase* db,
 {
   mNextPrefetched = false;
   mTable = table;
-  mRowPos = 0;
+  mRowPos = iterateForwards ? 0 : (table ? static_cast<int32_t>(table->GetCount()) - 1 : -1);
   mDB->m_enumerators.AppendElement(this);
 }
 
@@ -2840,11 +2550,11 @@ nsMsgDBEnumerator::~nsMsgDBEnumerator()
 
 void nsMsgDBEnumerator::Clear()
 {
-  mRowCursor = nullptr;
   mTable = nullptr;
   mResultHdr = nullptr;
-  if (mDB)
+  if (mDB) {
     mDB->m_enumerators.RemoveElement(this);
+  }
   mDB = nullptr;
 }
 
@@ -2853,38 +2563,30 @@ NS_IMPL_ISUPPORTS(nsMsgDBEnumerator, nsISimpleEnumerator)
 nsresult nsMsgDBEnumerator::GetRowCursor()
 {
   mDone = false;
-
-  if (!mDB || !mTable)
+  if (!mDB || !mTable) {
     return NS_ERROR_NULL_POINTER;
-
-  if (mIterateForwards)
-  {
-    mRowPos = -1;
   }
-  else
-  {
-    mdb_count numRows;
-    mTable->GetCount(mDB->GetEnv(), &numRows);
-    mRowPos = numRows; // startPos is 0 relative.
+  if (mIterateForwards) {
+    mRowPos = 0;
+  } else {
+    mRowPos = static_cast<int32_t>(mTable->GetCount()) - 1;
   }
-  return mTable->GetTableRowCursor(mDB->GetEnv(), mRowPos, getter_AddRefs(mRowCursor));
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgDBEnumerator::GetNext(nsISupports **aItem)
 {
-  if (!aItem)
+  if (!aItem) {
     return NS_ERROR_NULL_POINTER;
+  }
   nsresult rv = NS_OK;
-  if (!mNextPrefetched)
+  if (!mNextPrefetched) {
     rv = PrefetchNext();
-  if (NS_SUCCEEDED(rv))
-  {
-    if (mResultHdr)
-    {
-      *aItem = mResultHdr;
-      NS_ADDREF(*aItem);
-      mNextPrefetched = false;
-    }
+  }
+  if (NS_SUCCEEDED(rv) && mResultHdr) {
+    *aItem = mResultHdr;
+    NS_ADDREF(*aItem);
+    mNextPrefetched = false;
   }
   return rv;
 }
@@ -2892,80 +2594,67 @@ NS_IMETHODIMP nsMsgDBEnumerator::GetNext(nsISupports **aItem)
 nsresult nsMsgDBEnumerator::PrefetchNext()
 {
   nsresult rv = NS_OK;
-  nsIMdbRow* hdrRow;
-  uint32_t flags;
+  uint32_t flags = 0;
 
-  if (!mRowCursor)
-  {
-    rv = GetRowCursor();
-    if (NS_FAILED(rv))
-      return rv;
+  if (!mTable) {
+    mDone = true;
+    return NS_ERROR_FAILURE;
   }
 
-  do
-  {
+  do {
     mResultHdr = nullptr;
-    if (mIterateForwards)
-      rv = mRowCursor->NextRow(mDB->GetEnv(), &hdrRow, &mRowPos);
-    else
-      rv = mRowCursor->PrevRow(mDB->GetEnv(), &hdrRow, &mRowPos);
-    if (!hdrRow)
-    {
+    if (mRowPos < 0 || static_cast<uint32_t>(mRowPos) >= mTable->GetCount()) {
       mDone = true;
       return NS_ERROR_FAILURE;
     }
-    if (NS_FAILED(rv))
-    {
+    SummaryEntry *hdrRow = mTable->GetAt(static_cast<uint32_t>(mRowPos));
+    if (mIterateForwards) {
+      mRowPos++;
+    } else {
+      mRowPos--;
+    }
+    if (!hdrRow) {
       mDone = true;
-      return rv;
+      return NS_ERROR_FAILURE;
     }
-    //Get key from row
-    mdbOid outOid;
-    nsMsgKey key = nsMsgKey_None;
-    rv = hdrRow->GetOid(mDB->GetEnv(), &outOid);
-    if (NS_WARN_IF(NS_FAILED(rv)))
-      return rv;
-    key = outOid.mOid_Id;
-
+    nsMsgKey key = hdrRow->GetKey();
     rv = mDB->GetHdrFromUseCache(key, getter_AddRefs(mResultHdr));
-    if (NS_SUCCEEDED(rv) && mResultHdr)
-      hdrRow->Release();
-    else {
+    if (NS_FAILED(rv) || !mResultHdr) {
       rv = mDB->CreateMsgHdr(hdrRow, key, getter_AddRefs(mResultHdr));
-      if (NS_WARN_IF(NS_FAILED(rv)))
+      if (NS_WARN_IF(NS_FAILED(rv))) {
         return rv;
+      }
     }
-
-    if (mResultHdr)
+    if (mResultHdr) {
       mResultHdr->GetFlags(&flags);
-    else
+    } else {
       flags = 0;
-  }
-  while (mFilter && NS_FAILED(mFilter(mResultHdr, mClosure)) && !(flags & nsMsgMessageFlags::Expunged));
+    }
+  } while (mFilter && NS_FAILED(mFilter(mResultHdr, mClosure)) && !(flags & nsMsgMessageFlags::Expunged));
 
-  if (mResultHdr)
-  {
+  if (mResultHdr) {
     mNextPrefetched = true;
     return NS_OK;
   }
-  else
-    mNextPrefetched = false;
+  mNextPrefetched = false;
   return NS_ERROR_FAILURE;
 }
 
 NS_IMETHODIMP nsMsgDBEnumerator::HasMoreElements(bool *aResult)
 {
-  if (!aResult)
+  if (!aResult) {
     return NS_ERROR_NULL_POINTER;
+  }
 
-  if (!mNextPrefetched && (NS_FAILED(PrefetchNext())))
+  if (!mNextPrefetched && NS_FAILED(PrefetchNext())) {
     mDone = true;
+  }
   *aResult = !mDone;
   return NS_OK;
 }
 
 nsMsgFilteredDBEnumerator::nsMsgFilteredDBEnumerator(nsMsgDatabase* db,
-                                                     nsIMdbTable *table,
+                                                     SummaryList *table,
                                                      bool reverse,
                                                      nsIArray *searchTerms)
    : nsMsgDBEnumerator(db, table, nullptr, nullptr, !reverse)
@@ -3033,10 +2722,11 @@ nsMsgDatabase::EnumerateMessages(nsISimpleEnumerator* *result)
 {
   RememberLastUseTime();
   NS_ENSURE_ARG_POINTER(result);
-  nsMsgDBEnumerator* e = new nsMsgDBEnumerator(this, m_mdbAllMsgHeadersTable,
+  nsMsgDBEnumerator* e = new nsMsgDBEnumerator(this, m_headers,
                                                nullptr, nullptr);
-  if (!e)
+  if (!e) {
     return NS_ERROR_OUT_OF_MEMORY;
+  }
   NS_ADDREF(*result = e);
   return NS_OK;
 }
@@ -3045,7 +2735,7 @@ NS_IMETHODIMP
 nsMsgDatabase::ReverseEnumerateMessages(nsISimpleEnumerator* *result)
 {
   NS_ENSURE_ARG_POINTER(result);
-  nsMsgDBEnumerator* e = new nsMsgDBEnumerator(this, m_mdbAllMsgHeadersTable,
+  nsMsgDBEnumerator* e = new nsMsgDBEnumerator(this, m_headers,
                                                nullptr, nullptr, false);
   if (!e)
     return NS_ERROR_OUT_OF_MEMORY;
@@ -3058,8 +2748,8 @@ nsMsgDatabase::GetFilterEnumerator(nsIArray *searchTerms, bool aReverse,
                                    nsISimpleEnumerator **aResult)
 {
   NS_ENSURE_ARG_POINTER(aResult);
-  RefPtr<nsMsgFilteredDBEnumerator> e = 
-    new nsMsgFilteredDBEnumerator(this, m_mdbAllMsgHeadersTable, aReverse,
+  RefPtr<nsMsgFilteredDBEnumerator> e =
+    new nsMsgFilteredDBEnumerator(this, m_headers, aReverse,
                                   searchTerms);
 
   NS_ENSURE_TRUE(e, NS_ERROR_OUT_OF_MEMORY);
@@ -3080,8 +2770,7 @@ nsMsgDatabase::NextMatchingHdrs(nsISimpleEnumerator *aEnumerator,
     static_cast<nsMsgFilteredDBEnumerator *> (aEnumerator);
 
   // Force mRowPos to be initialized.
-  if (!enumerator->mRowCursor)
-    enumerator->GetRowCursor();
+  enumerator->GetRowCursor();
 
   if (aNumHdrsToLookAt)
   {
@@ -3127,12 +2816,13 @@ nsMsgDatabase::SyncCounts()
     return rv;
   bool hasMore = false;
 
-  mdb_count numHdrsInTable = 0;
+  uint32_t numHdrsInTable = 0;
   int32_t numUnread = 0;
   int32_t numHdrs = 0;
 
-  if (m_mdbAllMsgHeadersTable)
-    m_mdbAllMsgHeadersTable->GetCount(GetEnv(), &numHdrsInTable);
+  if (m_headers) {
+    numHdrsInTable = m_headers->GetCount();
+  }
   else
     return NS_ERROR_NULL_POINTER;
 
@@ -3166,32 +2856,19 @@ nsMsgDatabase::SyncCounts()
 NS_IMETHODIMP nsMsgDatabase::ListAllKeys(nsIMsgKeyArray *aKeys)
 {
   NS_ENSURE_ARG_POINTER(aKeys);
-  nsresult  rv = NS_OK;
-  nsCOMPtr<nsIMdbTableRowCursor> rowCursor;
-
   RememberLastUseTime();
 
-  if (m_mdbAllMsgHeadersTable)
-  {
-    uint32_t numMsgs = 0;
-    m_mdbAllMsgHeadersTable->GetCount(GetEnv(), &numMsgs);
+  if (m_headers) {
+    uint32_t numMsgs = m_headers->GetCount();
     aKeys->SetCapacity(numMsgs);
-    rv = m_mdbAllMsgHeadersTable->GetTableRowCursor(GetEnv(), -1,
-                                                     getter_AddRefs(rowCursor));
-    while (NS_SUCCEEDED(rv) && rowCursor)
-    {
-      mdbOid outOid;
-      mdb_pos  outPos;
-
-      rv = rowCursor->NextRowOid(GetEnv(), &outOid, &outPos);
-      // is this right? Mork is returning a 0 id, but that should valid.
-      if (outPos < 0 || outOid.mOid_Id == (mdb_id) -1)
-        break;
-      if (NS_SUCCEEDED(rv))
-        aKeys->AppendElement(outOid.mOid_Id);
+    for (uint32_t i = 0; i < numMsgs; i++) {
+      SummaryEntry* row = m_headers->GetAt(i);
+      if (row) {
+        aKeys->AppendElement(row->GetKey());
+      }
     }
   }
-  return rv;
+  return NS_OK;
 }
 
 class nsMsgDBThreadEnumerator : public nsISimpleEnumerator, public nsIDBChangeListener
@@ -3213,71 +2890,66 @@ protected:
     virtual ~nsMsgDBThreadEnumerator();
     nsresult          GetTableCursor(void);
     nsresult          PrefetchNext();
-    nsMsgDatabase*              mDB;
-    nsCOMPtr <nsIMdbPortTableCursor>  mTableCursor;
-    nsIMsgThread*                 mResultThread;
-    bool                        mDone;
+    nsMsgDatabase*    mDB;
+    nsTArray<nsMsgKey> mThreadKeys;
+    uint32_t          mIndex;
+    bool              mCursorInit;
+    nsIMsgThread*     mResultThread;
+    bool              mDone;
     bool              mNextPrefetched;
-    nsMsgDBThreadEnumeratorFilter     mFilter;
+    nsMsgDBThreadEnumeratorFilter mFilter;
 };
 
 nsMsgDBThreadEnumerator::nsMsgDBThreadEnumerator(nsMsgDatabase* db,
-                                     nsMsgDBThreadEnumeratorFilter filter)
-    : mDB(db), mTableCursor(nullptr), mResultThread(nullptr), mDone(false),
-      mFilter(filter)
+                                                 nsMsgDBThreadEnumeratorFilter filter)
+    : mDB(db), mIndex(0), mCursorInit(false), mResultThread(nullptr),
+      mDone(false), mNextPrefetched(false), mFilter(filter)
 {
     mDB->AddListener(this);
-    mNextPrefetched = false;
 }
 
 nsMsgDBThreadEnumerator::~nsMsgDBThreadEnumerator()
 {
-  mTableCursor = nullptr;
+  mThreadKeys.Clear();
   NS_IF_RELEASE(mResultThread);
-  if (mDB)
+  if (mDB) {
     mDB->RemoveListener(this);
+  }
 }
 
 NS_IMPL_ISUPPORTS(nsMsgDBThreadEnumerator, nsISimpleEnumerator, nsIDBChangeListener)
 
 
-/* void OnHdrFlagsChanged (in nsIMsgDBHdr aHdrChanged, in unsigned long aOldFlags, in unsigned long aNewFlags, in nsIDBChangeListener aInstigator); */
 NS_IMETHODIMP nsMsgDBThreadEnumerator::OnHdrFlagsChanged(nsIMsgDBHdr *aHdrChanged, uint32_t aOldFlags, uint32_t aNewFlags, nsIDBChangeListener *aInstigator)
 {
     return NS_OK;
 }
 
-//void OnHdrPropertyChanged(in nsIMsgDBHdr aHdrToChange, in bool aPreChange, 
-// inout uint32_t aStatus, in nsIDBChangeListener aInstigator);
 NS_IMETHODIMP
-nsMsgDBThreadEnumerator::OnHdrPropertyChanged(nsIMsgDBHdr *aHdrToChange, bool aPreChange, uint32_t *aStatus, 
-                                         nsIDBChangeListener * aInstigator)
+nsMsgDBThreadEnumerator::OnHdrPropertyChanged(nsIMsgDBHdr *aHdrToChange, bool aPreChange, uint32_t *aStatus,
+                                                nsIDBChangeListener * aInstigator)
 {
   return NS_OK;
 }
 
-/* void onHdrDeleted (in nsIMsgDBHdr aHdrChanged, in nsMsgKey aParentKey, in long aFlags, in nsIDBChangeListener aInstigator); */
 NS_IMETHODIMP nsMsgDBThreadEnumerator::OnHdrDeleted(nsIMsgDBHdr *aHdrChanged, nsMsgKey aParentKey, int32_t aFlags, nsIDBChangeListener *aInstigator)
 {
     return NS_OK;
 }
 
-/* void onHdrAdded (in nsIMsgDBHdr aHdrChanged, in nsMsgKey aParentKey, in long aFlags, in nsIDBChangeListener aInstigator); */
 NS_IMETHODIMP nsMsgDBThreadEnumerator::OnHdrAdded(nsIMsgDBHdr *aHdrChanged, nsMsgKey aParentKey, int32_t aFlags, nsIDBChangeListener *aInstigator)
 {
     return NS_OK;
 }
 
-/* void onParentChanged (in nsMsgKey aKeyChanged, in nsMsgKey oldParent, in nsMsgKey newParent, in nsIDBChangeListener aInstigator); */
 NS_IMETHODIMP nsMsgDBThreadEnumerator::OnParentChanged(nsMsgKey aKeyChanged, nsMsgKey oldParent, nsMsgKey newParent, nsIDBChangeListener *aInstigator)
 {
     return NS_OK;
 }
 
-/* void onAnnouncerGoingAway (in nsIDBChangeAnnouncer instigator); */
 NS_IMETHODIMP nsMsgDBThreadEnumerator::OnAnnouncerGoingAway(nsIDBChangeAnnouncer *instigator)
 {
-  mTableCursor = nullptr;
+  mThreadKeys.Clear();
   NS_IF_RELEASE(mResultThread);
   mDB->RemoveListener(this);
   mDB = nullptr;
@@ -3289,13 +2961,11 @@ NS_IMETHODIMP nsMsgDBThreadEnumerator::OnEvent(nsIMsgDatabase *aDB, const char *
   return NS_OK;
 }
 
-/* void onReadChanged (in nsIDBChangeListener aInstigator); */
 NS_IMETHODIMP nsMsgDBThreadEnumerator::OnReadChanged(nsIDBChangeListener *aInstigator)
 {
     return NS_OK;
 }
 
-/* void onJunkScoreChanged (in nsIDBChangeListener aInstigator); */
 NS_IMETHODIMP nsMsgDBThreadEnumerator::OnJunkScoreChanged(nsIDBChangeListener *aInstigator)
 {
     return NS_OK;
@@ -3303,16 +2973,15 @@ NS_IMETHODIMP nsMsgDBThreadEnumerator::OnJunkScoreChanged(nsIDBChangeListener *a
 
 nsresult nsMsgDBThreadEnumerator::GetTableCursor(void)
 {
-  nsresult rv = NS_OK;
-
-  if (!mDB || !mDB->m_mdbStore)
+  if (!mDB) {
     return NS_ERROR_NULL_POINTER;
-
-  mDB->m_mdbStore->GetPortTableCursor(mDB->GetEnv(),   mDB->m_hdrRowScopeToken, mDB->m_threadTableKindToken,
-    getter_AddRefs(mTableCursor));
-
-  if (NS_FAILED(rv))
-    return rv;
+  }
+  mThreadKeys.Clear();
+  for (auto iter = mDB->m_threadEntries.Iter(); !iter.Done(); iter.Next()) {
+    mThreadKeys.AppendElement(iter.Key());
+  }
+  mIndex = 0;
+  mCursorInit = true;
   return NS_OK;
 }
 
@@ -3322,74 +2991,59 @@ NS_IMETHODIMP nsMsgDBThreadEnumerator::GetNext(nsISupports **aItem)
 
   *aItem = nullptr;
   nsresult rv = NS_OK;
-  if (!mNextPrefetched)
+  if (!mNextPrefetched) {
     rv = PrefetchNext();
-  if (NS_SUCCEEDED(rv))
-  {
-    if (mResultThread)
-    {
-      *aItem = mResultThread;
-      NS_ADDREF(mResultThread);
-      mNextPrefetched = false;
-    }
+  }
+  if (NS_SUCCEEDED(rv) && mResultThread) {
+    *aItem = mResultThread;
+    NS_ADDREF(mResultThread);
+    mNextPrefetched = false;
   }
   return rv;
 }
 
-
 nsresult nsMsgDBThreadEnumerator::PrefetchNext()
 {
-  nsresult rv;
-  nsCOMPtr<nsIMdbTable> table;
-
-  if (!mDB)
+  if (!mDB) {
     return NS_ERROR_NULL_POINTER;
-
-  if (!mTableCursor)
-  {
-    rv = GetTableCursor();
-    if (NS_FAILED(rv))
-      return rv;
   }
-  while (true)
-  {
+  if (!mCursorInit) {
+    nsresult rv = GetTableCursor();
+    if (NS_FAILED(rv)) {
+      return rv;
+    }
+  }
+  while (true) {
     NS_IF_RELEASE(mResultThread);
     mResultThread = nullptr;
-    rv = mTableCursor->NextTable(mDB->GetEnv(), getter_AddRefs(table));
-    if (!table)
-    {
+    if (mIndex >= mThreadKeys.Length()) {
       mDone = true;
       return NS_ERROR_FAILURE;
     }
-    if (NS_FAILED(rv))
-    {
-      mDone = true;
-      return rv;
+    nsMsgKey threadKey = mThreadKeys[mIndex++];
+    RefPtr<SummaryList> table;
+    mDB->m_threadEntries.Get(threadKey, getter_AddRefs(table));
+    if (!table) {
+      continue;
     }
-
-    mdbOid tableId;
-    table->GetOid(mDB->GetEnv(), &tableId);
-
-    mResultThread = mDB->FindExistingThread(tableId.mOid_Id);
-    if (!mResultThread)
+    mResultThread = mDB->FindExistingThread(threadKey);
+    if (!mResultThread) {
       mResultThread = new nsMsgThread(mDB, table);
-
-    if (mResultThread)
-    {
+    }
+    if (mResultThread) {
       uint32_t numChildren = 0;
       NS_ADDREF(mResultThread);
       mResultThread->GetNumChildren(&numChildren);
-      // we've got empty thread; don't tell caller about it.
-      if (numChildren == 0)
+      if (numChildren == 0) {
         continue;
+      }
     }
-    if (mFilter && NS_FAILED(mFilter(mResultThread)))
+    if (mFilter && NS_FAILED(mFilter(mResultThread))) {
       continue;
-    else
-      break;
+    }
+    break;
   }
-  if (mResultThread)
-  {
+  if (mResultThread) {
     mNextPrefetched = true;
     return NS_OK;
   }
@@ -3432,7 +3086,7 @@ nsMsgDatabase::EnumerateMessagesWithFlag(nsISimpleEnumerator* *result, uint32_t 
 {
   RememberLastUseTime();
 
-  nsMsgDBEnumerator* e = new nsMsgDBEnumerator(this, m_mdbAllMsgHeadersTable, nsMsgFlagSetFilter, pFlag);
+  nsMsgDBEnumerator* e = new nsMsgDBEnumerator(this, m_headers, nsMsgFlagSetFilter, pFlag);
   if (!e)
     return NS_ERROR_OUT_OF_MEMORY;
   NS_ADDREF(*result = e);
@@ -3441,59 +3095,32 @@ nsMsgDatabase::EnumerateMessagesWithFlag(nsISimpleEnumerator* *result, uint32_t 
 
 NS_IMETHODIMP nsMsgDatabase::CreateNewHdr(nsMsgKey key, nsIMsgDBHdr **pnewHdr)
 {
-  nsresult  err = NS_OK;
-  nsIMdbRow    *hdrRow = nullptr;
-  struct mdbOid allMsgHdrsTableOID;
-
-  if (!pnewHdr || !m_mdbAllMsgHeadersTable || !m_mdbStore)
+  if (!pnewHdr || !m_headers) {
     return NS_ERROR_NULL_POINTER;
-
-  if (key != nsMsgKey_None)
-  {
-  allMsgHdrsTableOID.mOid_Scope = m_hdrRowScopeToken;
-  allMsgHdrsTableOID.mOid_Id = key;  // presumes 0 is valid key value
-
-  err = m_mdbStore->GetRow(GetEnv(), &allMsgHdrsTableOID, &hdrRow);
-  if (!hdrRow)
-    err  = m_mdbStore->NewRowWithOid(GetEnv(), &allMsgHdrsTableOID, &hdrRow);
   }
-  else
-  {
-    // Mork will assign an ID to the new row, generally the next available ID.
-    err  = m_mdbStore->NewRow(GetEnv(), m_hdrRowScopeToken, &hdrRow);
-    if (hdrRow)
-    {
-      struct mdbOid oid;
-      hdrRow->GetOid(GetEnv(), &oid);
-      key = oid.mOid_Id;
+
+  RefPtr<SummaryEntry> hdrRow;
+  if (key != nsMsgKey_None) {
+    hdrRow = m_headers->GetEntry(key);
+    if (!hdrRow) {
+      hdrRow = new SummaryEntry(key);
     }
-    else
-    {
-      // We failed to create a new row. That can happen if we run out of keys,
-      // which will force a reparse.
-      RefPtr<nsMsgKeyArray> keys = new nsMsgKeyArray;
-      if (NS_SUCCEEDED(ListAllKeys(keys)))
-      {
-        uint32_t numKeys;
-        keys->GetLength(&numKeys);
-        for (uint32_t i = 0; i < numKeys; i++)
-        {
-          if (keys->m_keys[i] >= kForceReparseKey)
-          {
-            // Force a reparse.
-            if (m_dbFolderInfo)
-              m_dbFolderInfo->SetBooleanProperty("forceReparse", true);
-            break;
-          }
-        }
+  } else {
+    nsMsgKey nextKey = 1;
+    if (m_dbFolderInfo) {
+      nsMsgKey highWater = 0;
+      m_dbFolderInfo->GetHighWater(&highWater);
+      if (highWater < kForceReparseKey) {
+        nextKey = highWater + 1;
       }
-      err = NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
     }
+    while (m_headers->HasKey(nextKey)) {
+      nextKey++;
+    }
+    key = nextKey;
+    hdrRow = new SummaryEntry(key);
   }
-  if (NS_FAILED(err))
-    return err;
-  err = CreateMsgHdr(hdrRow, key, pnewHdr);
-  return err;
+  return CreateMsgHdr(hdrRow, key, pnewHdr);
 }
 
 NS_IMETHODIMP nsMsgDatabase::AddNewHdrToDB(nsIMsgDBHdr *newHdr, bool notify)
@@ -3541,7 +3168,7 @@ NS_IMETHODIMP nsMsgDatabase::AddNewHdrToDB(nsIMsgDBHdr *newHdr, bool notify)
       m_dbFolderInfo->OnKeyAdded(key);
     }
 
-    err = m_mdbAllMsgHeadersTable->AddRow(GetEnv(), hdr->GetMDBRow());
+    m_headers->Add(hdr->GetEntry());
     if (notify)
     {
       nsMsgKey threadParent;
@@ -3566,15 +3193,18 @@ NS_IMETHODIMP nsMsgDatabase::CopyHdrFromExistingHdr(nsMsgKey key, nsIMsgDBHdr *e
     nsMsgHdr* sourceMsgHdr = static_cast<nsMsgHdr*>(existingHdr);      // closed system, cast ok
     nsMsgHdr *destMsgHdr = nullptr;
     CreateNewHdr(key, (nsIMsgDBHdr **) &destMsgHdr);
-    nsIMdbRow  *sourceRow = sourceMsgHdr->GetMDBRow();
-    if (!destMsgHdr || !sourceRow)
+    SummaryEntry *sourceRow = sourceMsgHdr->GetEntry();
+    if (!destMsgHdr || !sourceRow) {
       return NS_MSG_MESSAGE_NOT_FOUND;
+    }
 
-    nsIMdbRow  *destRow = destMsgHdr->GetMDBRow();
-    if (!destRow)
+    SummaryEntry *destRow = destMsgHdr->GetEntry();
+    if (!destRow) {
       return NS_ERROR_UNEXPECTED;
+    }
 
-    err = destRow->SetRow(GetEnv(), sourceRow);
+    destRow->CopyFrom(*sourceRow);
+    err = NS_OK;
     if (NS_SUCCEEDED(err))
     {
       // we may have gotten the header from a cache - calling SetRow
@@ -3589,79 +3219,99 @@ NS_IMETHODIMP nsMsgDatabase::CopyHdrFromExistingHdr(nsMsgKey key, nsIMsgDBHdr *e
   return err;
 }
 
-nsresult nsMsgDatabase::RowCellColumnTonsString(nsIMdbRow *hdrRow, mdb_token columnToken, nsAString &resultStr)
+nsresult nsMsgDatabase::GetEntryString(SummaryEntry *hdrRow, const char *colName, nsAString &resultStr)
 {
   NS_ENSURE_ARG_POINTER(hdrRow);
-
-  struct mdbYarn yarn;
-  nsresult rv = hdrRow->AliasCellYarn(GetEnv(), columnToken, &yarn);
-  NS_ENSURE_SUCCESS(rv, rv);
-  YarnTonsString(&yarn, resultStr);
-  return NS_OK;
-}
-
-// as long as the row still exists, and isn't changed, the returned const char ** will be valid.
-// But be very careful using this data - the caller should never return it in turn to another caller.
-nsresult nsMsgDatabase::RowCellColumnToConstCharPtr(nsIMdbRow *hdrRow, mdb_token columnToken, const char **ptr)
-{
-  NS_ENSURE_ARG_POINTER(hdrRow);
-
-  struct mdbYarn yarn;
-  nsresult rv = hdrRow->AliasCellYarn(GetEnv(), columnToken, &yarn);
-  NS_ENSURE_SUCCESS(rv, rv);
-  *ptr = (const char*)yarn.mYarn_Buf;
-  return NS_OK;
+  NS_ENSURE_ARG_POINTER(colName);
+  nsCString val;
+  nsresult rv = hdrRow->Props().GetString(colName, val);
+  if (NS_SUCCEEDED(rv)) {
+    CopyUTF8toUTF16(val, resultStr);
+  } else {
+    resultStr.Truncate();
+  }
+  return rv;
 }
 
 nsIMimeConverter *nsMsgDatabase::GetMimeConverter()
 {
-  if (!m_mimeConverter)
-  {
-    // apply mime decode
+  if (!m_mimeConverter) {
     m_mimeConverter = do_GetService(NS_MIME_CONVERTER_CONTRACTID);
   }
   return m_mimeConverter;
 }
 
-nsresult nsMsgDatabase::GetEffectiveCharset(nsIMdbRow *row, nsACString &resultCharset)
+nsresult nsMsgDatabase::GetEffectiveCharset(SummaryEntry *row, nsACString &resultCharset)
 {
   resultCharset.Truncate();
-  bool characterSetOverride;
-  m_dbFolderInfo->GetCharacterSetOverride(&characterSetOverride);
-  nsresult rv = RowCellColumnToCharPtr(row, m_messageCharSetColumnToken, getter_Copies(resultCharset));
-  if (NS_FAILED(rv) || resultCharset.IsEmpty() ||
-      resultCharset.Equals("us-ascii") || characterSetOverride)
-  {
-    rv = m_dbFolderInfo->GetEffectiveCharacterSet(resultCharset);
+  bool characterSetOverride = false;
+  if (m_dbFolderInfo) {
+    m_dbFolderInfo->GetCharacterSetOverride(&characterSetOverride);
   }
-  return rv;
+  if (row && !row->mCharset.IsEmpty() &&
+      !row->mCharset.Equals("us-ascii") && !characterSetOverride) {
+    resultCharset = row->mCharset;
+    return NS_OK;
+  }
+  if (m_dbFolderInfo) {
+    return m_dbFolderInfo->GetEffectiveCharacterSet(resultCharset);
+  }
+  return NS_ERROR_FAILURE;
 }
 
-nsresult nsMsgDatabase::RowCellColumnToMime2DecodedString(nsIMdbRow *row, mdb_token columnToken, nsAString &resultStr)
+static const nsCString& GetDirectOrPropString(SummaryEntry *row, const char *colName, nsCString &scratch)
 {
-  nsresult err = NS_OK;
-  const char *nakedString = nullptr;
-  err = RowCellColumnToConstCharPtr(row, columnToken, &nakedString);
-  if (NS_SUCCEEDED(err) && nakedString && strlen(nakedString))
-  {
+  if (strcmp(colName, "sender") == 0) {
+    return row->mSender;
+  }
+  if (strcmp(colName, "subject") == 0) {
+    return row->mSubject;
+  }
+  if (strcmp(colName, "recipients") == 0) {
+    return row->mRecipients;
+  }
+  if (strcmp(colName, "message-id") == 0) {
+    return row->mMessageId;
+  }
+  if (strcmp(colName, "references") == 0) {
+    return row->mReferences;
+  }
+  if (strcmp(colName, "ccList") == 0) {
+    return row->mCcList;
+  }
+  if (strcmp(colName, "bccList") == 0) {
+    return row->mBccList;
+  }
+  if (strcmp(colName, "msgCharSet") == 0) {
+    return row->mCharset;
+  }
+  scratch.Truncate();
+  (void) row->Props().GetString(colName, scratch);
+  return scratch;
+}
+
+nsresult nsMsgDatabase::GetMime2DecodedString(SummaryEntry *row, const char *colName, nsAString &resultStr)
+{
+  NS_ENSURE_ARG_POINTER(row);
+  NS_ENSURE_ARG_POINTER(colName);
+  nsCString scratch;
+  const nsCString &nakedString = GetDirectOrPropString(row, colName, scratch);
+  if (!nakedString.IsEmpty()) {
     GetMimeConverter();
-    if (m_mimeConverter)
-    {
-      nsAutoString decodedStr;
+    if (m_mimeConverter) {
       nsCString charSet;
       GetEffectiveCharset(row, charSet);
-
-      err = m_mimeConverter->DecodeMimeHeader(nakedString, charSet.get(),
-        false, true, resultStr);
+      return m_mimeConverter->DecodeMimeHeader(nakedString.get(), charSet.get(),
+                                               false, true, resultStr);
     }
   }
-  return err;
+  return NS_OK;
 }
 
-nsresult nsMsgDatabase::RowCellColumnToAddressCollationKey(nsIMdbRow *row, mdb_token colToken, uint8_t **result, uint32_t *len)
+nsresult nsMsgDatabase::GetAddressCollationKey(SummaryEntry *row, const char *colName, uint8_t **result, uint32_t *len)
 {
   nsString sender;
-  nsresult rv = RowCellColumnToMime2DecodedString(row, colToken, sender);
+  nsresult rv = GetMime2DecodedString(row, colName, sender);
   NS_ENSURE_SUCCESS(rv, rv);
 
   nsString name;
@@ -3672,27 +3322,14 @@ nsresult nsMsgDatabase::RowCellColumnToAddressCollationKey(nsIMdbRow *row, mdb_t
 nsresult nsMsgDatabase::GetCollationKeyGenerator()
 {
   nsresult err = NS_OK;
-  if (!m_collationKeyGenerator)
-  {
-    nsCOMPtr <nsILocale> locale;
-    nsAutoString localeName;
-
-    // get a locale service
-    nsCOMPtr <nsILocaleService> localeService = do_GetService(NS_LOCALESERVICE_CONTRACTID, &err);
-    if (NS_SUCCEEDED(err))
-    {
-      // do this for a new db if no UI to be provided for locale selection
+  if (!m_collationKeyGenerator) {
+    nsCOMPtr<nsILocale> locale;
+    nsCOMPtr<nsILocaleService> localeService = do_GetService(NS_LOCALESERVICE_CONTRACTID, &err);
+    if (NS_SUCCEEDED(err)) {
       err = localeService->GetApplicationLocale(getter_AddRefs(locale));
-
-      if (locale)
-      {
-        // or generate a locale from a stored locale name ("en_US", "fr_FR")
-        //err = localeFactory->NewLocale(&localeName, &locale);
-
-        nsCOMPtr <nsICollationFactory> f = do_CreateInstance(NS_COLLATIONFACTORY_CONTRACTID, &err);
-        if (NS_SUCCEEDED(err) && f)
-        {
-          // get a collation interface instance
+      if (locale) {
+        nsCOMPtr<nsICollationFactory> f = do_CreateInstance(NS_COLLATIONFACTORY_CONTRACTID, &err);
+        if (NS_SUCCEEDED(err) && f) {
           err = f->CreateCollation(locale, getter_AddRefs(m_collationKeyGenerator));
         }
       }
@@ -3701,29 +3338,23 @@ nsresult nsMsgDatabase::GetCollationKeyGenerator()
   return err;
 }
 
-nsresult nsMsgDatabase::RowCellColumnToCollationKey(nsIMdbRow *row, mdb_token columnToken, uint8_t **result, uint32_t *len)
+nsresult nsMsgDatabase::GetCollationKey(SummaryEntry *row, const char *colName, uint8_t **result, uint32_t *len)
 {
-  const char *nakedString = nullptr;
-  nsresult err;
-
-  err = RowCellColumnToConstCharPtr(row, columnToken, &nakedString);
-  if (!nakedString)
-    nakedString = "";
-  if (NS_SUCCEEDED(err))
-  {
-    GetMimeConverter();
-    if (m_mimeConverter)
-    {
-      nsCString decodedStr;
-      nsCString charSet;
-      GetEffectiveCharset(row, charSet);
-
-      err = m_mimeConverter->DecodeMimeHeaderToUTF8(
-        nsDependentCString(nakedString), charSet.get(), false,
-        true, decodedStr);
-      if (NS_SUCCEEDED(err))
-        err = CreateCollationKey(NS_ConvertUTF8toUTF16(decodedStr), len, result);
-    }
+  NS_ENSURE_ARG_POINTER(row);
+  NS_ENSURE_ARG_POINTER(colName);
+  nsCString scratch;
+  const nsCString &nakedString = GetDirectOrPropString(row, colName, scratch);
+  GetMimeConverter();
+  if (!m_mimeConverter) {
+    return NS_ERROR_FAILURE;
+  }
+  nsCString decodedStr;
+  nsCString charSet;
+  GetEffectiveCharset(row, charSet);
+  nsresult err = m_mimeConverter->DecodeMimeHeaderToUTF8(
+    nakedString, charSet.get(), false, true, decodedStr);
+  if (NS_SUCCEEDED(err)) {
+    err = CreateCollationKey(NS_ConvertUTF8toUTF16(decodedStr), len, result);
   }
   return err;
 }
@@ -3733,12 +3364,11 @@ nsMsgDatabase::CompareCollationKeys(uint32_t len1, uint8_t *key1, uint32_t len2,
                                     uint8_t *key2, int32_t *result)
 {
   nsresult rv = GetCollationKeyGenerator();
-  NS_ENSURE_SUCCESS(rv,rv);
-  if (!m_collationKeyGenerator) return NS_ERROR_FAILURE;
-
-  rv = m_collationKeyGenerator->CompareRawSortKey(key1,len1,key2,len2,result);
-  NS_ENSURE_SUCCESS(rv,rv);
-  return rv;
+  NS_ENSURE_SUCCESS(rv, rv);
+  if (!m_collationKeyGenerator) {
+    return NS_ERROR_FAILURE;
+  }
+  return m_collationKeyGenerator->CompareRawSortKey(key1, len1, key2, len2, result);
 }
 
 NS_IMETHODIMP
@@ -3746,364 +3376,129 @@ nsMsgDatabase::CreateCollationKey(const nsAString& sourceString, uint32_t *len,
                                   uint8_t **result)
 {
   nsresult err = GetCollationKeyGenerator();
-  NS_ENSURE_SUCCESS(err,err);
-  if (!m_collationKeyGenerator) return NS_ERROR_FAILURE;
-
-  err = m_collationKeyGenerator->AllocateRawSortKey(nsICollation::kCollationCaseInSensitive, sourceString, result, len);
-  NS_ENSURE_SUCCESS(err,err);
-  return err;
+  NS_ENSURE_SUCCESS(err, err);
+  if (!m_collationKeyGenerator) {
+    return NS_ERROR_FAILURE;
+  }
+  return m_collationKeyGenerator->AllocateRawSortKey(nsICollation::kCollationCaseInSensitive, sourceString, result, len);
 }
 
-nsresult nsMsgDatabase::RowCellColumnToUInt32(nsIMdbRow *hdrRow, mdb_token columnToken, uint32_t &uint32Result, uint32_t defaultValue)
+nsresult nsMsgDatabase::GetEntryUInt32(SummaryEntry *hdrRow, const char *colName, uint32_t &uint32Result, uint32_t defaultValue)
 {
-  return RowCellColumnToUInt32(hdrRow, columnToken, &uint32Result, defaultValue);
+  return GetEntryUInt32(hdrRow, colName, &uint32Result, defaultValue);
 }
 
-nsresult nsMsgDatabase::RowCellColumnToUInt32(nsIMdbRow *hdrRow, mdb_token columnToken, uint32_t *uint32Result, uint32_t defaultValue)
+nsresult nsMsgDatabase::GetEntryUInt32(SummaryEntry *hdrRow, const char *colName, uint32_t *uint32Result, uint32_t defaultValue)
 {
-  nsresult  err = NS_OK;
-
-  if (uint32Result)
+  if (!uint32Result) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  if (!hdrRow || !colName) {
     *uint32Result = defaultValue;
-  if (hdrRow)  // ### probably should be an error if hdrRow is NULL...
-  {
-    struct mdbYarn yarn;
-    err = hdrRow->AliasCellYarn(GetEnv(), columnToken, &yarn);
-    if (NS_SUCCEEDED(err))
-      YarnToUInt32(&yarn, uint32Result);
-  }
-  return err;
-}
-
-nsresult nsMsgDatabase::UInt32ToRowCellColumn(nsIMdbRow *row, mdb_token columnToken, uint32_t value)
-{
-  struct mdbYarn yarn;
-  char  yarnBuf[100];
-
-  if (!row)
     return NS_ERROR_NULL_POINTER;
-
-  yarn.mYarn_Buf = (void *) yarnBuf;
-  yarn.mYarn_Size = sizeof(yarnBuf);
-  yarn.mYarn_Fill = yarn.mYarn_Size;
-  yarn.mYarn_Form = 0;
-  yarn.mYarn_Grow = NULL;
-  return row->AddColumn(GetEnv(),  columnToken, UInt32ToYarn(&yarn, value));
+  }
+  return hdrRow->Props().GetUInt32(colName, uint32Result, defaultValue);
 }
 
-nsresult nsMsgDatabase::UInt64ToRowCellColumn(nsIMdbRow *row, mdb_token columnToken, uint64_t value)
+nsresult nsMsgDatabase::GetEntryUInt64(SummaryEntry *hdrRow, const char *colName,
+                                              uint64_t *uint64Result,
+                                              uint64_t defaultValue)
 {
-  NS_ENSURE_ARG_POINTER(row);
-  struct mdbYarn yarn;
-  char  yarnBuf[17]; // max string is 16 bytes, + 1 for null.
-
-  yarn.mYarn_Buf = (void *) yarnBuf;
-  yarn.mYarn_Size = sizeof(yarnBuf);
-  yarn.mYarn_Form = 0;
-  yarn.mYarn_Grow = NULL;
-  PR_snprintf((char *) yarn.mYarn_Buf, yarn.mYarn_Size, "%llx", value);
-  yarn.mYarn_Fill = PL_strlen((const char *) yarn.mYarn_Buf);
-  return row->AddColumn(GetEnv(),  columnToken, &yarn);
-}
-
-nsresult
-nsMsgDatabase::RowCellColumnToUInt64(nsIMdbRow *hdrRow, mdb_token columnToken,
-                                     uint64_t *uint64Result,
-                                     uint64_t defaultValue)
-{
-  nsresult  err = NS_OK;
-
-  if (uint64Result)
+  if (!uint64Result) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  if (!hdrRow || !colName) {
     *uint64Result = defaultValue;
-  if (hdrRow)  // ### probably should be an error if hdrRow is NULL...
-  {
-    struct mdbYarn yarn;
-    err = hdrRow->AliasCellYarn(GetEnv(), columnToken, &yarn);
-    if (NS_SUCCEEDED(err))
-      YarnToUInt64(&yarn, uint64Result);
+    return NS_ERROR_NULL_POINTER;
   }
-  return err;
+  return hdrRow->Props().GetUInt64(colName, uint64Result, defaultValue);
 }
 
-nsresult nsMsgDatabase::CharPtrToRowCellColumn(nsIMdbRow *row, mdb_token columnToken, const char *charPtr)
+nsresult nsMsgDatabase::GetProperty(SummaryEntry *row, const char *propertyName, char **result)
 {
-  if (!row)
+  NS_ENSURE_ARG_POINTER(result);
+  *result = nullptr;
+  if (!row || !propertyName) {
     return NS_ERROR_NULL_POINTER;
-
-  struct mdbYarn yarn;
-  yarn.mYarn_Buf = (void *) charPtr;
-  yarn.mYarn_Size = PL_strlen((const char *) yarn.mYarn_Buf) + 1;
-  yarn.mYarn_Fill = yarn.mYarn_Size - 1;
-  yarn.mYarn_Form = 0;  // what to do with this? we're storing csid in the msg hdr...
-
-  return row->AddColumn(GetEnv(),  columnToken, &yarn);
-}
-
-// caller must NS_Free result
-nsresult nsMsgDatabase::RowCellColumnToCharPtr(nsIMdbRow *row, mdb_token columnToken, char **result)
-{
-  nsresult  err = NS_ERROR_NULL_POINTER;
-
-  if (row && result)
-  {
-    struct mdbYarn yarn;
-    err = row->AliasCellYarn(GetEnv(), columnToken, &yarn);
-    if (NS_SUCCEEDED(err))
-    {
-      *result = (char *)NS_Alloc(yarn.mYarn_Fill + 1);
-      if (*result)
-      {
-        if (yarn.mYarn_Fill > 0)
-          memcpy(*result, yarn.mYarn_Buf, yarn.mYarn_Fill);
-        (*result)[yarn.mYarn_Fill] = '\0';
-      }
-      else
-        err = NS_ERROR_OUT_OF_MEMORY;
-
-    }
   }
-  return err;
-}
-
-
-
-/* static */struct mdbYarn *nsMsgDatabase::nsStringToYarn(struct mdbYarn *yarn, const nsAString &str)
-{
-  yarn->mYarn_Buf = ToNewCString(NS_ConvertUTF16toUTF8(str));
-  yarn->mYarn_Size = str.Length() + 1;
-  yarn->mYarn_Fill = yarn->mYarn_Size - 1;
-  yarn->mYarn_Form = 0;  // what to do with this? we're storing csid in the msg hdr...
-  return yarn;
-}
-
-/* static */struct mdbYarn *nsMsgDatabase::UInt32ToYarn(struct mdbYarn *yarn, uint32_t i)
-{
-  PR_snprintf((char *) yarn->mYarn_Buf, yarn->mYarn_Size, "%lx", i);
-  yarn->mYarn_Fill = PL_strlen((const char *) yarn->mYarn_Buf);
-  yarn->mYarn_Form = 0;  // what to do with this? Should be parsed out of the mime2 header?
-  return yarn;
-}
-
-/* static */struct mdbYarn *nsMsgDatabase::UInt64ToYarn(struct mdbYarn *yarn, uint64_t i)
-{
-  PR_snprintf((char *) yarn->mYarn_Buf, yarn->mYarn_Size, "%llx", i);
-  yarn->mYarn_Fill = PL_strlen((const char *) yarn->mYarn_Buf);
-  yarn->mYarn_Form = 0;
-  return yarn;
-}
-
-/* static */void nsMsgDatabase::YarnTonsString(struct mdbYarn *yarn, nsAString &str)
-{
-  const char* buf = (const char*)yarn->mYarn_Buf;
-  if (buf)
-    CopyASCIItoUTF16(Substring(buf, buf + yarn->mYarn_Fill), str);
-  else
-    str.Truncate();
-}
-
-/* static */void nsMsgDatabase::YarnTonsCString(struct mdbYarn *yarn, nsACString &str)
-{
-    const char* buf = (const char*)yarn->mYarn_Buf;
-    if (buf)
-        str.Assign(buf, yarn->mYarn_Fill);
-    else
-        str.Truncate();
-}
-
-// WARNING - if yarn is empty, *pResult will not be changed!!!!
-// this is so we can leave default values as they were.
-/* static */void nsMsgDatabase::YarnToUInt32(struct mdbYarn *yarn, uint32_t *pResult)
-{
-  uint8_t numChars = std::min<mdb_fill>(8, yarn->mYarn_Fill);
-
-  if (numChars == 0)
-    return;
-
-  *pResult = MsgUnhex((char *) yarn->mYarn_Buf, numChars);
-}
-
-// WARNING - if yarn is empty, *pResult will not be changed!!!!
-// this is so we can leave default values as they were.
-/* static */void nsMsgDatabase::YarnToUInt64(struct mdbYarn *yarn, uint64_t *pResult)
-{
-  uint8_t numChars = std::min<mdb_fill>(16, yarn->mYarn_Fill);
-
-  if (numChars == 0)
-    return;
-
-  *pResult = MsgUnhex((char *) yarn->mYarn_Buf, numChars);
-}
-
-nsresult nsMsgDatabase::GetProperty(nsIMdbRow *row, const char *propertyName, char **result)
-{
-  nsresult err = NS_OK;
-  mdb_token  property_token;
-
-  if (m_mdbStore)
-    err = m_mdbStore->StringToToken(GetEnv(),  propertyName, &property_token);
-  else
-    err = NS_ERROR_NULL_POINTER;
-  if (NS_SUCCEEDED(err))
-    err = RowCellColumnToCharPtr(row, property_token, result);
-
-  return err;
-}
-
-nsresult nsMsgDatabase::SetProperty(nsIMdbRow *row, const char *propertyName, const char *propertyVal)
-{
-  nsresult err = NS_OK;
-  mdb_token  property_token;
-
-  NS_ENSURE_STATE(m_mdbStore); // db might have been closed out from under us.
-  if (!row)
-    return NS_ERROR_NULL_POINTER;
-
-  err = m_mdbStore->StringToToken(GetEnv(),  propertyName, &property_token);
-  if (NS_SUCCEEDED(err))
-    CharPtrToRowCellColumn(row, property_token, propertyVal);
-  return err;
-}
-
-nsresult nsMsgDatabase::GetPropertyAsNSString(nsIMdbRow *row, const char *propertyName, nsAString &result)
-{
-  nsresult err = NS_OK;
-  mdb_token  property_token;
-
-  NS_ENSURE_STATE(m_mdbStore); // db might have been closed out from under us.
-  if (!row)
-    return NS_ERROR_NULL_POINTER;
-
-  err = m_mdbStore->StringToToken(GetEnv(),  propertyName, &property_token);
-  if (NS_SUCCEEDED(err))
-    err = RowCellColumnTonsString(row, property_token, result);
-
-  return err;
-}
-
-nsresult nsMsgDatabase::SetPropertyFromNSString(nsIMdbRow *row, const char *propertyName, const nsAString &propertyVal)
-{
-  nsresult err = NS_OK;
-  mdb_token  property_token;
-
-  NS_ENSURE_STATE(m_mdbStore); // db might have been closed out from under us.
-  if (!row)
-    return NS_ERROR_NULL_POINTER;
-
-  err = m_mdbStore->StringToToken(GetEnv(),  propertyName, &property_token);
-  if (NS_SUCCEEDED(err))
-    return SetNSStringPropertyWithToken(row, property_token, propertyVal);
-
-  return err;
-}
-
-
-nsresult nsMsgDatabase::GetUint32Property(nsIMdbRow *row, const char *propertyName, uint32_t *result, uint32_t defaultValue)
-{
-  nsresult err = NS_OK;
-  mdb_token  property_token;
-
-  NS_ENSURE_STATE(m_mdbStore); // db might have been closed out from under us.
-  if (!row)
-    return NS_ERROR_NULL_POINTER;
-
-  err = m_mdbStore->StringToToken(GetEnv(),  propertyName, &property_token);
-  if (NS_SUCCEEDED(err))
-    err = RowCellColumnToUInt32(row, property_token, result, defaultValue);
-
-  return err;
-}
-
-nsresult nsMsgDatabase::GetUint64Property(nsIMdbRow *row, const char *propertyName, uint64_t *result, uint64_t defaultValue)
-{
-  nsresult err = NS_OK;
-  mdb_token property_token;
-
-  NS_ENSURE_STATE(m_mdbStore); // db might have been closed out from under us.
-  if (!row)
-    return NS_ERROR_NULL_POINTER;
-
-  err = m_mdbStore->StringToToken(GetEnv(), propertyName, &property_token);
-  if (NS_SUCCEEDED(err))
-    err = RowCellColumnToUInt64(row, property_token, result, defaultValue);
-
-  return err;
-}
-
-nsresult nsMsgDatabase::SetUint32Property(nsIMdbRow *row, const char *propertyName, uint32_t propertyVal)
-{
-  struct mdbYarn yarn;
-  char  int32StrBuf[20];
-  yarn.mYarn_Buf = int32StrBuf;
-  yarn.mYarn_Size = sizeof(int32StrBuf);
-  yarn.mYarn_Fill = sizeof(int32StrBuf);
-
-  NS_ENSURE_STATE(m_mdbStore); // db might have been closed out from under us.
-  if (!row)
-    return NS_ERROR_NULL_POINTER;
-
-  mdb_token  property_token;
-
-  nsresult err = m_mdbStore->StringToToken(GetEnv(),  propertyName, &property_token);
-  if (NS_SUCCEEDED(err))
-  {
-    UInt32ToYarn(&yarn, propertyVal);
-    err = row->AddColumn(GetEnv(), property_token, &yarn);
+  nsCString val;
+  nsresult rv = row->Props().GetString(propertyName, val);
+  if (NS_FAILED(rv)) {
+    return rv;
   }
-  return err;
+  *result = ToNewCString(val);
+  return *result ? NS_OK : NS_ERROR_OUT_OF_MEMORY;
 }
 
-nsresult nsMsgDatabase::SetUint64Property(nsIMdbRow *row,
-                                          const char *propertyName,
-                                          uint64_t propertyVal)
+nsresult nsMsgDatabase::SetProperty(SummaryEntry *row, const char *propertyName, const char *propertyVal)
 {
-  struct mdbYarn yarn;
-  char  int64StrBuf[100];
-  yarn.mYarn_Buf = int64StrBuf;
-  yarn.mYarn_Size = sizeof(int64StrBuf);
-  yarn.mYarn_Fill = sizeof(int64StrBuf);
-
-  NS_ENSURE_STATE(m_mdbStore); // db might have been closed out from under us.
-  if (!row)
+  if (!row || !propertyName) {
     return NS_ERROR_NULL_POINTER;
-
-  mdb_token  property_token;
-
-  nsresult err = m_mdbStore->StringToToken(GetEnv(),  propertyName, &property_token);
-  if (NS_SUCCEEDED(err))
-  {
-    UInt64ToYarn(&yarn, propertyVal);
-    err = row->AddColumn(GetEnv(), property_token, &yarn);
   }
-  return err;
+  if (propertyVal) {
+    row->Props().SetString(propertyName, nsDependentCString(propertyVal));
+  } else {
+    row->Props().Remove(propertyName);
+  }
+  return NS_OK;
 }
 
-nsresult nsMsgDatabase::GetBooleanProperty(nsIMdbRow *row, const char *propertyName, 
-                                     bool *result, 
-                                     bool defaultValue /* = false */)
+nsresult nsMsgDatabase::GetPropertyAsNSString(SummaryEntry *row, const char *propertyName, nsAString &result)
 {
-  uint32_t res;
-  nsresult rv = GetUint32Property(row, propertyName, &res, (uint32_t) defaultValue);
-  *result = !!res;
+  return GetEntryString(row, propertyName, result);
+}
+
+nsresult nsMsgDatabase::SetPropertyFromNSString(SummaryEntry *row, const char *propertyName, const nsAString &propertyVal)
+{
+  if (!row || !propertyName) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  row->Props().SetString(propertyName, NS_ConvertUTF16toUTF8(propertyVal));
+  return NS_OK;
+}
+
+nsresult nsMsgDatabase::GetUint32Property(SummaryEntry *row, const char *propertyName, uint32_t *result, uint32_t defaultValue)
+{
+  return GetEntryUInt32(row, propertyName, result, defaultValue);
+}
+
+nsresult nsMsgDatabase::GetUint64Property(SummaryEntry *row, const char *propertyName, uint64_t *result, uint64_t defaultValue)
+{
+  return GetEntryUInt64(row, propertyName, result, defaultValue);
+}
+
+nsresult nsMsgDatabase::SetUint32Property(SummaryEntry *row, const char *propertyName, uint32_t propertyVal)
+{
+  if (!row || !propertyName) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  row->Props().SetUInt32(propertyName, propertyVal);
+  return NS_OK;
+}
+
+nsresult nsMsgDatabase::SetUint64Property(SummaryEntry *row, const char *propertyName, uint64_t propertyVal)
+{
+  if (!row || !propertyName) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  row->Props().SetUInt64(propertyName, propertyVal);
+  return NS_OK;
+}
+
+nsresult nsMsgDatabase::GetBooleanProperty(SummaryEntry *row, const char *propertyName,
+                                           bool *result, bool defaultValue)
+{
+  uint32_t res = 0;
+  nsresult rv = GetUint32Property(row, propertyName, &res, static_cast<uint32_t>(defaultValue));
+  *result = (res != 0);
   return rv;
 }
 
-nsresult nsMsgDatabase::SetBooleanProperty(nsIMdbRow *row, const char *propertyName, 
-                                    bool propertyVal)
+nsresult nsMsgDatabase::SetBooleanProperty(SummaryEntry *row, const char *propertyName,
+                                           bool propertyVal)
 {
-  return SetUint32Property(row, propertyName, (uint32_t) propertyVal);
+  return SetUint32Property(row, propertyName, propertyVal ? 1 : 0);
 }
-
-nsresult nsMsgDatabase::SetNSStringPropertyWithToken(nsIMdbRow *row, mdb_token aProperty, const nsAString &propertyStr)
-{
-  NS_ENSURE_ARG(row);
-  struct mdbYarn yarn;
-
-  yarn.mYarn_Grow = NULL;
-  nsresult err = row->AddColumn(GetEnv(), aProperty, nsStringToYarn(&yarn, propertyStr));
-  free((char *)yarn.mYarn_Buf);  // won't need this when we have nsCString
-  return err;
-}
-
 
 uint32_t nsMsgDatabase::GetCurVersion()
 {
@@ -4307,7 +3702,7 @@ nsresult nsMsgDatabase::InitRefHash()
 
   // Create enumerator to go through all messages with references
   nsCOMPtr <nsISimpleEnumerator> enumerator;
-  enumerator = new nsMsgDBEnumerator(this, m_mdbAllMsgHeadersTable, nsReferencesOnlyFilter, nullptr);
+  enumerator = new nsMsgDBEnumerator(this, m_headers, nsReferencesOnlyFilter, nullptr);
   if (enumerator == nullptr)
     return NS_ERROR_OUT_OF_MEMORY;
 
@@ -4331,71 +3726,29 @@ nsresult nsMsgDatabase::InitRefHash()
 
 nsresult nsMsgDatabase::CreateNewThread(nsMsgKey threadId, const char *subject, nsMsgThread **pnewThread)
 {
-  nsresult  err = NS_OK;
-  nsCOMPtr<nsIMdbTable> threadTable;
-  struct mdbOid threadTableOID;
-  struct mdbOid allThreadsTableOID;
-
-  if (!pnewThread || !m_mdbStore)
+  if (!pnewThread) {
     return NS_ERROR_NULL_POINTER;
-
-  threadTableOID.mOid_Scope = m_hdrRowScopeToken;
-  threadTableOID.mOid_Id = threadId;
-
-  // Under some circumstances, mork seems to reuse an old table when we create one.
-  // Prevent problems from that by finding any old table first, and deleting its rows.
-  nsresult res = GetStore()->GetTable(GetEnv(), &threadTableOID, getter_AddRefs(threadTable));
-  if (NS_SUCCEEDED(res) && threadTable)
-    threadTable->CutAllRows(GetEnv());
-
-  err  = GetStore()->NewTableWithOid(GetEnv(), &threadTableOID, m_threadTableKindToken,
-    false, nullptr, getter_AddRefs(threadTable));
-  if (NS_FAILED(err))
-    return err;
-
-  allThreadsTableOID.mOid_Scope = m_threadRowScopeToken;
-  allThreadsTableOID.mOid_Id = threadId;
-
-  // add a row for this thread in the table of all threads that we'll use
-  // to do our mapping between subject strings and threads.
-  nsCOMPtr<nsIMdbRow> threadRow;
-
-  err = m_mdbStore->GetRow(GetEnv(), &allThreadsTableOID,
-                           getter_AddRefs(threadRow));
-  if (!threadRow)
-  {
-    err  = m_mdbStore->NewRowWithOid(GetEnv(), &allThreadsTableOID,
-                                     getter_AddRefs(threadRow));
-    if (NS_SUCCEEDED(err) && threadRow)
-    {
-      if (m_mdbAllThreadsTable)
-        m_mdbAllThreadsTable->AddRow(GetEnv(), threadRow);
-      err = CharPtrToRowCellColumn(threadRow, m_threadSubjectColumnToken, subject);
-    }
-  }
-  else
-  {
-#ifdef DEBUG_David_Bienvenu
-    NS_WARNING("odd that thread row already exists");
-#endif
-    threadRow->CutAllColumns(GetEnv());
-    nsCOMPtr<nsIMdbRow> metaRow;
-    threadTable->GetMetaRow(GetEnv(), nullptr, nullptr, getter_AddRefs(metaRow));
-    if (metaRow)
-      metaRow->CutAllColumns(GetEnv());
-
-    CharPtrToRowCellColumn(threadRow, m_threadSubjectColumnToken, subject);
   }
 
+  RefPtr<SummaryList> threadTable = new SummaryList();
+  RefPtr<SummaryEntry> threadRow = new SummaryEntry(threadId);
+  threadRow->Props().SetUInt32("threadId", threadId);
+  if (subject) {
+    threadRow->Props().SetString("subject", nsDependentCString(subject));
+  }
+  threadTable->SetMeta(threadRow);
+  m_threadEntries.Put(threadId, threadTable);
+  if (m_threadsList) {
+    m_threadsList->Add(threadRow);
+  }
 
   *pnewThread = new nsMsgThread(this, threadTable);
-  if (*pnewThread)
-  {
+  if (*pnewThread) {
     (*pnewThread)->SetThreadKey(threadId);
-     m_cachedThread = *pnewThread;
+    m_cachedThread = *pnewThread;
      m_cachedThreadId = threadId;
   }
-  return err;
+  return NS_OK;
 }
 
 
@@ -4428,73 +3781,24 @@ nsIMsgThread *nsMsgDatabase::GetThreadForReference(nsCString &msgID, nsIMsgDBHdr
   return thread;
 }
 
-nsIMsgThread *  nsMsgDatabase::GetThreadForSubject(nsCString &subject)
+nsIMsgThread *nsMsgDatabase::GetThreadForSubject(nsCString &subject)
 {
-  nsIMsgThread *thread = nullptr;
-
-  mdbYarn  subjectYarn;
-
-  subjectYarn.mYarn_Buf = (void*)subject.get();
-  subjectYarn.mYarn_Fill = PL_strlen(subject.get());
-  subjectYarn.mYarn_Form = 0;
-  subjectYarn.mYarn_Size = subjectYarn.mYarn_Fill;
-
-  nsCOMPtr <nsIMdbRow>  threadRow;
-  mdbOid    outRowId;
-  if (m_mdbStore)
-  {
-    nsresult result = m_mdbStore->FindRow(GetEnv(), m_threadRowScopeToken,
-      m_threadSubjectColumnToken, &subjectYarn,  &outRowId, getter_AddRefs(threadRow));
-    if (NS_SUCCEEDED(result) && threadRow)
-    {
-      //Get key from row
-      mdbOid outOid;
-      nsMsgKey key = nsMsgKey_None;
-      if (NS_SUCCEEDED(threadRow->GetOid(GetEnv(), &outOid)))
-        key = outOid.mOid_Id;
-      // find thread header for header whose message id we matched.
-      // It is fine if key was not found,
-      // GetThreadForThreadId(nsMsgKey_None) returns nullptr.
-      thread = GetThreadForThreadId(key);
-    }
-#ifdef DEBUG_bienvenu1
-    else
-    {
-      nsresult  rv;
-      RefPtr<nsMsgThread> pThread;
-
-      nsCOMPtr <nsIMdbPortTableCursor> tableCursor;
-      m_mdbStore->GetPortTableCursor(GetEnv(), m_hdrRowScopeToken, m_threadTableKindToken,
-                                     getter_AddRefs(tableCursor));
-
-        nsCOMPtr<nsIMdbTable> table;
-
-        while (true)
-        {
-          rv = tableCursor->NextTable(GetEnv(), getter_AddRefs(table));
-          if (!table)
-            break;
-          if (NS_FAILED(rv))
-            break;
-
-          pThread = new nsMsgThread(this, table);
-          if (pThread)
-          {
-            nsCString curSubject;
-            pThread->GetSubject(curSubject);
-            if (subject.Equals(curSubject))
-            {
-              NS_ERROR("thread with subject exists, but FindRow didn't find it\n");
-              break;
-            }
-          }
-          else
-            break;
-        }
-      }
-#endif
+  if (!m_threadsList || subject.IsEmpty()) {
+    return nullptr;
   }
-  return thread;
+  uint32_t count = m_threadsList->GetCount();
+  for (uint32_t i = 0; i < count; i++) {
+    SummaryEntry *row = m_threadsList->GetAt(i);
+    if (!row) {
+      continue;
+    }
+    nsCString curSubject;
+    if (NS_SUCCEEDED(row->Props().GetString("subject", curSubject)) &&
+        curSubject.Equals(subject)) {
+      return GetThreadForThreadId(row->GetKey());
+    }
+  }
+  return nullptr;
 }
 
 // Returns thread that contains a message that references the passed message ID
@@ -4633,45 +3937,20 @@ NS_IMETHODIMP nsMsgDatabase::GetMsgHdrForMessageID(const char *aMsgID, nsIMsgDBH
 {
   NS_ENSURE_ARG_POINTER(aHdr);
   NS_ENSURE_ARG_POINTER(aMsgID);
-  nsIMsgDBHdr  *msgHdr = nullptr;
-  nsresult rv = NS_OK;
-  mdbYarn  messageIdYarn;
-
-  messageIdYarn.mYarn_Buf = (void *) aMsgID;
-  messageIdYarn.mYarn_Fill = PL_strlen(aMsgID);
-  messageIdYarn.mYarn_Form = 0;
-  messageIdYarn.mYarn_Size = messageIdYarn.mYarn_Fill;
-
-  nsIMdbRow *hdrRow;
-  mdbOid outRowId;
-  nsresult result;
-  if (m_mdbStore)
-    result = m_mdbStore->FindRow(GetEnv(), m_hdrRowScopeToken,
-      m_messageIdColumnToken, &messageIdYarn,  &outRowId,
-      &hdrRow);
-  else
-    return NS_ERROR_FAILURE;
-  if (NS_SUCCEEDED(result) && hdrRow)
-  {
-    //Get key from row
-    mdbOid outOid;
-    nsMsgKey key = nsMsgKey_None;
-    rv = hdrRow->GetOid(GetEnv(), &outOid);
-    if (NS_WARN_IF(NS_FAILED(rv)))
-      return rv;
-    key = outOid.mOid_Id;
-
-    rv = GetHdrFromUseCache(key, &msgHdr);
-    if (NS_SUCCEEDED(rv) && msgHdr)
-      hdrRow->Release();
-    else {
+  nsIMsgDBHdr *msgHdr = nullptr;
+  SummaryEntry *hdrRow = FindRowByProp("message-id", nsDependentCString(aMsgID));
+  if (hdrRow) {
+    nsMsgKey key = hdrRow->GetKey();
+    nsresult rv = GetHdrFromUseCache(key, &msgHdr);
+    if (NS_FAILED(rv) || !msgHdr) {
       rv = CreateMsgHdr(hdrRow, key, &msgHdr);
-      if (NS_WARN_IF(NS_FAILED(rv)))
+      if (NS_WARN_IF(NS_FAILED(rv))) {
         return rv;
+      }
     }
   }
-  *aHdr = msgHdr; // already addreffed above.
-  return NS_OK; // it's not an error not to find a msg hdr.
+  *aHdr = msgHdr;
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgDatabase::GetMsgHdrForGMMsgID(const char *aGMMsgId, nsIMsgDBHdr **aHdr)
@@ -4679,76 +3958,33 @@ NS_IMETHODIMP nsMsgDatabase::GetMsgHdrForGMMsgID(const char *aGMMsgId, nsIMsgDBH
   NS_ENSURE_ARG_POINTER(aGMMsgId);
   NS_ENSURE_ARG_POINTER(aHdr);
   nsIMsgDBHdr *msgHdr = nullptr;
-  nsresult rv = NS_OK;
-  mdbYarn gMailMessageIdYarn;
-  gMailMessageIdYarn.mYarn_Buf = (void *) aGMMsgId;
-  gMailMessageIdYarn.mYarn_Fill = strlen(aGMMsgId);
-  gMailMessageIdYarn.mYarn_Form = 0;
-  gMailMessageIdYarn.mYarn_Size = gMailMessageIdYarn.mYarn_Fill;
-
-  nsIMdbRow *hdrRow;
-  mdbOid outRowId;
-  nsresult result;
-  mdb_token property_token;
-  NS_ENSURE_TRUE(m_mdbStore, NS_ERROR_NULL_POINTER);
-  result = m_mdbStore->StringToToken(GetEnv(), "X-GM-MSGID",
-    &property_token);
-  NS_ENSURE_SUCCESS(result, result);
-  result = m_mdbStore->FindRow(GetEnv(), m_hdrRowScopeToken,
-    property_token, &gMailMessageIdYarn, &outRowId, &hdrRow);
-  if (NS_SUCCEEDED(result) && hdrRow)
-  {
-    // Get key from row
-    mdbOid outOid;
-    rv = hdrRow->GetOid(GetEnv(), &outOid);
-    NS_ENSURE_SUCCESS(rv, rv);
-    nsMsgKey key = outOid.mOid_Id;
-    rv = GetHdrFromUseCache(key, &msgHdr);
-    if ((NS_SUCCEEDED(rv) && msgHdr))
-      hdrRow->Release();
-    else {
+  SummaryEntry *hdrRow = FindRowByProp("X-GM-MSGID", nsDependentCString(aGMMsgId));
+  if (hdrRow) {
+    nsMsgKey key = hdrRow->GetKey();
+    nsresult rv = GetHdrFromUseCache(key, &msgHdr);
+    if (NS_FAILED(rv) || !msgHdr) {
       rv = CreateMsgHdr(hdrRow, key, &msgHdr);
-      if (NS_WARN_IF(NS_FAILED(rv)))
+      if (NS_WARN_IF(NS_FAILED(rv))) {
         return rv;
+      }
     }
   }
   *aHdr = msgHdr;
-  return NS_OK; // it's not an error not to find a msg hdr.
+  return NS_OK;
 }
 
 nsIMsgDBHdr *nsMsgDatabase::GetMsgHdrForSubject(nsCString &subject)
 {
   nsIMsgDBHdr *msgHdr = nullptr;
-  nsresult rv = NS_OK;
-  mdbYarn subjectYarn;
-
-  subjectYarn.mYarn_Buf = (void*)subject.get();
-  subjectYarn.mYarn_Fill = PL_strlen(subject.get());
-  subjectYarn.mYarn_Form = 0;
-  subjectYarn.mYarn_Size = subjectYarn.mYarn_Fill;
-
-  nsIMdbRow *hdrRow;
-  mdbOid outRowId;
-  nsresult result = GetStore()->FindRow(GetEnv(), m_hdrRowScopeToken,
-    m_subjectColumnToken, &subjectYarn,  &outRowId,
-    &hdrRow);
-  if (NS_SUCCEEDED(result) && hdrRow)
-  {
-    //Get key from row
-    mdbOid outOid;
-    nsMsgKey key = nsMsgKey_None;
-    rv = hdrRow->GetOid(GetEnv(), &outOid);
-    if (NS_WARN_IF(NS_FAILED(rv)))
-      return nullptr;
-    key = outOid.mOid_Id;
-
-    rv = GetHdrFromUseCache(key, &msgHdr);
-    if (NS_SUCCEEDED(rv) && msgHdr)
-      hdrRow->Release();
-    else {
+  SummaryEntry *hdrRow = FindRowByProp("subject", subject);
+  if (hdrRow) {
+    nsMsgKey key = hdrRow->GetKey();
+    nsresult rv = GetHdrFromUseCache(key, &msgHdr);
+    if (NS_FAILED(rv) || !msgHdr) {
       rv = CreateMsgHdr(hdrRow, key, &msgHdr);
-      if (NS_WARN_IF(NS_FAILED(rv)))
+      if (NS_WARN_IF(NS_FAILED(rv))) {
         return nullptr;
+      }
     }
   }
   return msgHdr;
@@ -4803,25 +4039,14 @@ nsIMsgThread *  nsMsgDatabase::GetThreadForThreadId(nsMsgKey threadId)
     NS_ADDREF(retThread);
     return retThread;
   }
-  if (m_mdbStore)
-  {
-    mdbOid tableId;
-    tableId.mOid_Id = threadId;
-    tableId.mOid_Scope = m_hdrRowScopeToken;
-
-    nsCOMPtr<nsIMdbTable> threadTable;
-    nsresult res = m_mdbStore->GetTable(GetEnv(), &tableId,
-                                        getter_AddRefs(threadTable));
-
-    if (NS_SUCCEEDED(res) && threadTable)
-    {
-      retThread = new nsMsgThread(this, threadTable);
-      if (retThread)
-      {
-        NS_ADDREF(retThread);
-        m_cachedThread = retThread;
-        m_cachedThreadId = threadId;
-      }
+  RefPtr<SummaryList> threadTable;
+  m_threadEntries.Get(threadId, getter_AddRefs(threadTable));
+  if (threadTable) {
+    retThread = new nsMsgThread(this, threadTable);
+    if (retThread) {
+      NS_ADDREF(retThread);
+      m_cachedThread = retThread;
+      m_cachedThreadId = threadId;
     }
   }
   return retThread;
@@ -5410,9 +4635,10 @@ nsresult nsMsgDatabase::PurgeExcessMessages(uint32_t numHeadersToKeep,
   bool hasMore = false;
   nsTArray<nsMsgKey> keysToDelete;
 
-  mdb_count numHdrs = 0;
-  if (m_mdbAllMsgHeadersTable)
-    m_mdbAllMsgHeadersTable->GetCount(GetEnv(), &numHdrs);
+  uint32_t numHdrs = 0;
+  if (m_headers) {
+    numHdrs = m_headers->GetCount();
+  }
   else
     return NS_ERROR_NULL_POINTER;
 
@@ -5710,101 +4936,79 @@ nsMsgDatabase::GetNewList(uint32_t *aCount, nsMsgKey **aNewKeys)
     return NS_OK;
 }
 
-nsresult nsMsgDatabase::GetSearchResultsTable(const char *searchFolderUri, bool createIfMissing, nsIMdbTable **table)
+nsresult nsMsgDatabase::GetCachedSearchList(const char *searchFolderUri, bool createIfMissing, SummaryList **table)
 {
-  mdb_kind kindToken;
-  mdb_count numTables;
-  mdb_bool mustBeUnique;
-  NS_ENSURE_TRUE(m_mdbStore, NS_ERROR_NULL_POINTER);
-
-  nsresult err = m_mdbStore->StringToToken(GetEnv(), searchFolderUri, &kindToken);
-  err = m_mdbStore->GetTableKind(GetEnv(), m_hdrRowScopeToken,  kindToken,
-                                  &numTables, &mustBeUnique, table);
-  if ((!*table || NS_FAILED(err)) && createIfMissing)
-    err = m_mdbStore->NewTable(GetEnv(), m_hdrRowScopeToken, kindToken, true, nullptr, table);
-
-  return *table ? err : NS_ERROR_FAILURE;
+  NS_ENSURE_ARG_POINTER(searchFolderUri);
+  NS_ENSURE_ARG_POINTER(table);
+  *table = nullptr;
+  nsDependentCString key(searchFolderUri);
+  RefPtr<SummaryList> found;
+  m_cachedSearches.Get(key, getter_AddRefs(found));
+  if (!found && createIfMissing) {
+    found = new SummaryList();
+    m_cachedSearches.Put(key, found);
+  }
+  if (!found) {
+    return NS_ERROR_FAILURE;
+  }
+  found.forget(table);
+  return NS_OK;
 }
 
 NS_IMETHODIMP
 nsMsgDatabase::GetCachedHits(const char *aSearchFolderUri, nsISimpleEnumerator **aEnumerator)
 {
-  nsCOMPtr <nsIMdbTable> table;
-  (void) GetSearchResultsTable(aSearchFolderUri, false, getter_AddRefs(table));
-  if (!table)
-    return NS_ERROR_FAILURE; // expected result for no cached hits
+  RefPtr<SummaryList> table;
+  (void) GetCachedSearchList(aSearchFolderUri, false, getter_AddRefs(table));
+  if (!table) {
+    return NS_ERROR_FAILURE;
+  }
   nsMsgDBEnumerator* e = new nsMsgDBEnumerator(this, table, nullptr, nullptr);
-  if (e == nullptr)
-      return NS_ERROR_OUT_OF_MEMORY;
+  if (!e) {
+    return NS_ERROR_OUT_OF_MEMORY;
+  }
   NS_ADDREF(*aEnumerator = e);
   return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgDatabase::RefreshCache(const char *aSearchFolderUri, uint32_t aNumKeys, nsMsgKey *aNewHits, uint32_t *aNumBadHits, nsMsgKey **aStaleHits)
 {
-  nsCOMPtr <nsIMdbTable> table;
-  nsresult err = GetSearchResultsTable(aSearchFolderUri, true, getter_AddRefs(table));
+  RefPtr<SummaryList> table;
+  nsresult err = GetCachedSearchList(aSearchFolderUri, true, getter_AddRefs(table));
   NS_ENSURE_SUCCESS(err, err);
-  // update the table so that it just contains aNewHits.
-  // And, keep track of the headers in the original table but not in aNewHits, so we
-  // can put those in aStaleHits.
-  // both aNewHits and the db table are sorted by uid/key.
-  // So, start at the beginning of the table and the aNewHits array.
   uint32_t newHitIndex = 0;
   uint32_t tableRowIndex = 0;
-
-  uint32_t rowCount;
-  table->GetCount(GetEnv(), &rowCount);
+  uint32_t rowCount = table->GetCount();
   nsTArray<nsMsgKey> staleHits;
-  // should assert that each array is sorted
-  while (newHitIndex < aNumKeys || tableRowIndex < rowCount)
-  {
-    mdbOid oid;
+  while (newHitIndex < aNumKeys || tableRowIndex < rowCount) {
     nsMsgKey tableRowKey = nsMsgKey_None;
-    if (tableRowIndex < rowCount)
-    {
-      nsresult ret = table->PosToOid (GetEnv(), tableRowIndex, &oid);
-      if (NS_FAILED(ret))
-      {
+    if (tableRowIndex < rowCount) {
+      SummaryEntry *r = table->GetAt(tableRowIndex);
+      if (!r) {
         tableRowIndex++;
         continue;
       }
-      tableRowKey = oid.mOid_Id;  // ### TODO need the real key for the 0th key problem.
+      tableRowKey = r->GetKey();
     }
-
-    if (newHitIndex < aNumKeys && aNewHits[newHitIndex] == tableRowKey)
-    {
+    if (newHitIndex < aNumKeys && aNewHits[newHitIndex] == tableRowKey) {
       newHitIndex++;
       tableRowIndex++;
-      continue;
-    }
-    else if (tableRowIndex >= rowCount || (newHitIndex < aNumKeys && aNewHits[newHitIndex] < tableRowKey))
-    {
-      nsCOMPtr <nsIMdbRow> hdrRow;
-      mdbOid rowObjectId;
-
-      rowObjectId.mOid_Id = aNewHits[newHitIndex];
-      rowObjectId.mOid_Scope = m_hdrRowScopeToken;
-      err = m_mdbStore->GetRow(GetEnv(), &rowObjectId, getter_AddRefs(hdrRow));
-      if (hdrRow)
-      {
-        table->AddRow(GetEnv(), hdrRow);
-        mdb_pos newPos;
-        table->MoveRow(GetEnv(), hdrRow, rowCount, tableRowIndex, &newPos);
+    } else if (tableRowIndex >= rowCount || (newHitIndex < aNumKeys && aNewHits[newHitIndex] < tableRowKey)) {
+      SummaryEntry *hdrRow = m_headers
+        ? m_headers->GetEntry(aNewHits[newHitIndex]) : nullptr;
+      if (hdrRow) {
+        table->Add(hdrRow);
+        table->Move(hdrRow, tableRowIndex);
         rowCount++;
         tableRowIndex++;
       }
       newHitIndex++;
-      continue;
-    }
-    else if (newHitIndex >= aNumKeys || aNewHits[newHitIndex] > tableRowKey)
-    {
+    } else {
       staleHits.AppendElement(tableRowKey);
-      table->CutOid(GetEnv(), &oid);
+      table->Remove(tableRowKey);
       rowCount--;
-      continue; // don't increment tableRowIndex since we removed that row.
     }
-   }
+  }
    *aNumBadHits = staleHits.Length();
    if (*aNumBadHits)
    {
@@ -5818,101 +5022,78 @@ NS_IMETHODIMP nsMsgDatabase::RefreshCache(const char *aSearchFolderUri, uint32_t
 
 #ifdef DEBUG_David_Bienvenu
   printf("after refreshing cache\n");
-  // iterate over table and assert that it's in id order
-  table->GetCount(GetEnv(), &rowCount);
-  mdbOid oid;
-  tableRowIndex = 0;
-  mdb_id prevId = 0;
-  while (tableRowIndex < rowCount)
-  {
-    nsresult ret = table->PosToOid (m_mdbEnv, tableRowIndex++, &oid);
-    if (tableRowIndex > 1 && oid.mOid_Id <= prevId)
-    {
+  rowCount = table->GetCount();
+  nsMsgKey prevId = 0;
+  for (uint32_t i = 0; i < rowCount; i++) {
+    SummaryEntry *r = table->GetAt(i);
+    nsMsgKey curId = r ? r->GetKey() : 0;
+    if (i > 0 && curId <= prevId) {
       NS_ASSERTION(false, "inserting row into cached hits table, not sorted correctly");
-      printf("key %lx is before or equal %lx\n", prevId, oid.mOid_Id);
+      printf("key %lx is before or equal %lx\n", prevId, curId);
     }
-    prevId = oid.mOid_Id;
+    prevId = curId;
   }
-
 #endif
   Commit(nsMsgDBCommitType::kLargeCommit);
   return NS_OK;
 }
 
 // search sorted table
-mdb_pos nsMsgDatabase::FindInsertIndexInSortedTable(nsIMdbTable *table, mdb_id idToInsert)
+int32_t nsMsgDatabase::FindInsertIndexInSortedTable(SummaryList *table, nsMsgKey idToInsert)
 {
-  mdb_pos searchPos = 0;
-  uint32_t rowCount;
-  table->GetCount(GetEnv(), &rowCount);
-  mdb_pos hi = rowCount;
-  mdb_pos lo = 0;
+  if (!table) {
+    return 0;
+  }
+  int32_t hi = static_cast<int32_t>(table->GetCount());
+  int32_t lo = 0;
 
-  while (hi > lo)
-  {
-    mdbOid outOid;
-    searchPos = (lo + hi - 1) / 2;
-    table->PosToOid(GetEnv(), searchPos, &outOid);
-    if (outOid.mOid_Id == idToInsert)
-    {
+  while (hi > lo) {
+    int32_t searchPos = (lo + hi - 1) / 2;
+    SummaryEntry *r = table->GetAt(static_cast<uint32_t>(searchPos));
+    nsMsgKey key = r ? r->GetKey() : nsMsgKey_None;
+    if (key == idToInsert) {
       NS_ASSERTION(false, "id shouldn't be in table");
       return hi;
     }
-    if (outOid.mOid_Id > idToInsert)
+    if (key > idToInsert) {
       hi = searchPos;
-    else // if (outOid.mOid_Id <  idToInsert)
+    } else {
       lo = searchPos + 1;
+    }
   }
   return hi;
 }
 NS_IMETHODIMP
 nsMsgDatabase::UpdateHdrInCache(const char *aSearchFolderUri, nsIMsgDBHdr *aHdr, bool aAdd)
 {
-  nsCOMPtr <nsIMdbTable> table;
-  nsresult err = GetSearchResultsTable(aSearchFolderUri, true, getter_AddRefs(table));
+  RefPtr<SummaryList> table;
+  nsresult err = GetCachedSearchList(aSearchFolderUri, true, getter_AddRefs(table));
   NS_ENSURE_SUCCESS(err, err);
-  nsMsgKey key;
-  err = aHdr->GetMessageKey(&key);
-  nsMsgHdr* msgHdr = static_cast<nsMsgHdr*>(aHdr);  // closed system, so this is ok
-  nsIMdbRow* hdrRow = msgHdr->GetMDBRow();
-  if (NS_SUCCEEDED(err) && m_mdbStore && hdrRow)
-  {
-    if (!aAdd)
-    {
-      table->CutRow(m_mdbEnv, hdrRow);
-    }
-    else
-    {
-      mdbOid rowId;
-      hdrRow->GetOid(m_mdbEnv, &rowId);
-      mdb_pos insertPos = FindInsertIndexInSortedTable(table, rowId.mOid_Id);
-      uint32_t rowCount;
-      table->GetCount(m_mdbEnv, &rowCount);
-      table->AddRow(m_mdbEnv, hdrRow);
-      mdb_pos newPos;
-      table->MoveRow(m_mdbEnv, hdrRow, rowCount, insertPos, &newPos);
+  nsMsgHdr* msgHdr = static_cast<nsMsgHdr*>(aHdr);
+  SummaryEntry* hdrRow = msgHdr ? msgHdr->GetEntry() : nullptr;
+  if (hdrRow) {
+    if (!aAdd) {
+      table->Remove(hdrRow);
+    } else {
+      int32_t insertPos = FindInsertIndexInSortedTable(table, hdrRow->GetKey());
+      table->Add(hdrRow);
+      if (insertPos >= 0) {
+        table->Move(hdrRow, static_cast<uint32_t>(insertPos));
+      }
     }
   }
-
-//  if (aAdd)
- // if we need to add this hdr, we need to insert it in key order.
   return NS_OK;
 }
 NS_IMETHODIMP
 nsMsgDatabase::HdrIsInCache(const char* aSearchFolderUri, nsIMsgDBHdr *aHdr, bool *aResult)
 {
   NS_ENSURE_ARG_POINTER(aResult);
-  nsCOMPtr <nsIMdbTable> table;
-  nsresult err = GetSearchResultsTable(aSearchFolderUri, true, getter_AddRefs(table));
+  RefPtr<SummaryList> table;
+  nsresult err = GetCachedSearchList(aSearchFolderUri, true, getter_AddRefs(table));
   NS_ENSURE_SUCCESS(err, err);
-  nsMsgKey key;
+  nsMsgKey key = nsMsgKey_None;
   aHdr->GetMessageKey(&key);
-  mdbOid rowObjectId;
-  rowObjectId.mOid_Id = key;
-  rowObjectId.mOid_Scope = m_hdrRowScopeToken;
-  mdb_bool hasOid;
-  err =  table->HasOid(GetEnv(), &rowObjectId, &hasOid);
-  *aResult = hasOid;
-  return err;
+  *aResult = table->HasKey(key);
+  return NS_OK;
 }
 

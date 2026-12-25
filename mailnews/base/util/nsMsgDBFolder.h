@@ -57,8 +57,8 @@ public:
   NS_DECL_NSIJUNKMAILCLASSIFICATIONLISTENER
   NS_DECL_NSIMSGTRAITCLASSIFICATIONLISTENER
   
-  NS_IMETHOD WriteToFolderCacheElem(nsIMsgFolderCacheElement *element);
-  NS_IMETHOD ReadFromFolderCacheElem(nsIMsgFolderCacheElement *element);
+  NS_IMETHOD WriteToSummaryHeader();
+  NS_IMETHOD ReadFromSummaryHeader();
 
   // nsRDFResource overrides
   NS_IMETHOD Init(const char* aURI) override;
