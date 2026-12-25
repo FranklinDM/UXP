@@ -342,6 +342,7 @@ NS_IMETHODIMP nsMsgThreadedDBView::Sort(nsMsgViewSortTypeValue sortType, nsMsgVi
         // of expanding.
         m_viewFlags &= ~(nsMsgViewFlagsType::kThreadedDisplay | nsMsgViewFlagsType::kGroupBySort);
         ExpandAll();
+        RemoveDummyRows();
         //			m_idArray.RemoveAll();
         //			m_flags.Clear();
         m_havePrevView = true;
@@ -443,8 +444,16 @@ nsresult nsMsgThreadedDBView::ListThreadIds(nsMsgKey *startMsg, bool unreadOnly,
         AdjustReadFlag(msgHdr, &msgFlags);
         // try adding in MSG_VIEW_FLAG_ISTHREAD flag for unreadonly view.
         pFlags[numListed] = msgFlags | MSG_VIEW_FLAG_ISTHREAD | threadFlags;
-        if (numChildren > 1)
+        if (numChildren > 1) {
           pFlags[numListed] |= MSG_VIEW_FLAG_HASCHILDREN;
+          // Mark dummy-root threads (>1 sibling with nsMsgKey_None parent)
+          // upfront in threaded view so collapsed rows blank remaining columns
+          // immediately without waiting for expansion.
+          if ((m_viewFlags & nsMsgViewFlagsType::kThreadedDisplay) &&
+              IsDummyRootThread(threadHdr, numChildren)) {
+            pFlags[numListed] |= MSG_VIEW_FLAG_DUMMY;
+          }
+        }
         
         numListed++;
       }

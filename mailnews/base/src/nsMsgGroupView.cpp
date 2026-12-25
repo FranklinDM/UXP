@@ -741,8 +741,10 @@ NS_IMETHODIMP nsMsgGroupView::GetCellProperties(int32_t aRow,
   {
     aProperties.AssignLiteral("dummy read");
 
-    if (!(m_flags[aRow] & nsMsgMessageFlags::Elided))
+    if (!(m_flags[aRow] & nsMsgMessageFlags::Elided) ||
+        !(m_viewFlags & nsMsgViewFlagsType::kGroupBySort)) {
       return NS_OK;
+    }
 
     // Set unread property if a collapsed group thread has unread.
     nsCOMPtr <nsIMsgDBHdr> msgHdr;
@@ -776,7 +778,8 @@ NS_IMETHODIMP nsMsgGroupView::CellTextForColumn(int32_t aRow,
   if (!IsValidIndex(aRow))
     return NS_MSG_INVALID_DBVIEW_INDEX;
 
-  if (m_flags[aRow] & MSG_VIEW_FLAG_DUMMY && aColumnName[0] != 'u')
+  if ((m_viewFlags & nsMsgViewFlagsType::kGroupBySort) &&
+      (m_flags[aRow] & MSG_VIEW_FLAG_DUMMY) && aColumnName[0] != 'u')
   {
     nsCOMPtr <nsIMsgDBHdr> msgHdr;
     nsresult rv = GetMsgHdrForViewIndex(aRow, getter_AddRefs(msgHdr));

@@ -2057,6 +2057,18 @@ NS_IMETHODIMP nsMsgDBView::CellTextForColumn(int32_t aRow,
     return NS_MSG_INVALID_DBVIEW_INDEX;
   }
 
+  // In threaded view (not Group-by-Sort), dummy parent rows represent a missing
+  // ancestor message: show only the subject and leave the remaining columns blank.
+  if ((m_viewFlags & nsMsgViewFlagsType::kThreadedDisplay) &&
+      !(m_viewFlags & nsMsgViewFlagsType::kGroupBySort) &&
+      (m_flags[aRow] & MSG_VIEW_FLAG_DUMMY)) {
+    if (aColumnName[0] == 's' && aColumnName[1] == 'u') {
+      return FetchSubject(msgHdr, m_flags[aRow], aValue);
+    }
+    aValue.Truncate();
+    return NS_OK;
+  }
+
   nsCOMPtr<nsIMsgThread> thread;
 
   switch (aColumnName[0])
@@ -5291,7 +5303,7 @@ nsresult nsMsgDBView::ExpandByIndex(nsMsgViewIndex index, uint32_t *pNumExpanded
 
   if (numExpanded > 0)
   {
-    m_flags[index] = flags;
+    m_flags[index] = (m_flags[index] & MSG_VIEW_FLAG_DUMMY) | flags;
     NoteChange(index, 1, nsMsgViewNotificationCode::changed);
   }
   NoteStartChange(index + 1, numExpanded, nsMsgViewNotificationCode::insertOrDelete);
@@ -5841,6 +5853,43 @@ NS_IMETHODIMP nsMsgDBView::RemoveTreeRows(nsMsgViewIndex aIndex,
   return NS_OK;
 }
 
+// static
+bool nsMsgDBView::IsDummyRootThread(nsIMsgThread *aThread, uint32_t aNumChildren)
+{
+  if (!aThread || aNumChildren <= 1) {
+    return false;
+  }
+  uint32_t rootCount = 0;
+  for (uint32_t idx = 0; idx < aNumChildren; idx++) {
+    nsCOMPtr<nsIMsgDBHdr> childHdr;
+    if (NS_SUCCEEDED(aThread->GetChildHdrAt(idx, getter_AddRefs(childHdr))) &&
+        childHdr) {
+      nsMsgKey pKey = nsMsgKey_None;
+      childHdr->GetThreadParent(&pKey);
+      if (pKey == nsMsgKey_None) {
+        rootCount++;
+        if (rootCount > 1) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+void nsMsgDBView::RemoveDummyRows()
+{
+  int32_t countBeforeStrip = GetSize();
+  for (int32_t i = countBeforeStrip - 1; i >= 0; i--) {
+    if (m_flags[i] & MSG_VIEW_FLAG_DUMMY) {
+      RemoveRows(i, 1);
+    }
+  }
+  if (GetSize() != countBeforeStrip) {
+    AdjustRowCount(countBeforeStrip, GetSize());
+  }
+}
+
 nsresult nsMsgDBView::ListIdsInThread(nsIMsgThread *threadHdr, nsMsgViewIndex startOfThreadViewIndex, uint32_t *pNumListed)
 {
   NS_ENSURE_ARG(threadHdr);
@@ -5855,6 +5904,55 @@ nsresult nsMsgDBView::ListIdsInThread(nsIMsgThread *threadHdr, nsMsgViewIndex st
   NS_ASSERTION(numChildren, "Empty thread in view/db");
   if (!numChildren)
     return NS_OK;
+
+  // Detect dummy-root thread (multiple top-level siblings with
+  // mThreadParent == nsMsgKey_None, created for a missing parent).
+  bool hasDummyRoot =
+    (m_viewFlags & nsMsgViewFlagsType::kThreadedDisplay) &&
+    !(m_viewFlags & nsMsgViewFlagsType::kGroupBySort) &&
+    IsDummyRootThread(threadHdr, numChildren);
+
+  if (hasDummyRoot) {
+    m_flags[startOfThreadViewIndex] |= MSG_VIEW_FLAG_DUMMY;
+    if (!InsertEmptyRows(viewIndex, numChildren)) {
+      return NS_ERROR_OUT_OF_MEMORY;
+    }
+    for (uint32_t idx = 0; idx < numChildren; idx++) {
+      nsCOMPtr<nsIMsgDBHdr> msgHdr;
+      if (NS_FAILED(threadHdr->GetChildHdrAt(idx, getter_AddRefs(msgHdr))) ||
+          !msgHdr) {
+        continue;
+      }
+      nsMsgKey pKey = nsMsgKey_None;
+      msgHdr->GetThreadParent(&pKey);
+      if (pKey != nsMsgKey_None) {
+        continue;
+      }
+      if (!(m_viewFlags & nsMsgViewFlagsType::kShowIgnored)) {
+        bool ignored = false;
+        msgHdr->GetIsKilled(&ignored);
+        if (ignored) {
+          continue;
+        }
+      }
+      nsMsgKey msgKey = nsMsgKey_None;
+      uint32_t msgFlags = 0;
+      uint32_t newFlags = 0;
+      msgHdr->GetMessageKey(&msgKey);
+      msgHdr->GetFlags(&msgFlags);
+      AdjustReadFlag(msgHdr, &msgFlags);
+      SetMsgHdrAt(msgHdr, viewIndex, msgKey, msgFlags & ~MSG_VIEW_FLAGS, 1);
+      msgHdr->AndFlags(~(MSG_VIEW_FLAG_ISTHREAD | nsMsgMessageFlags::Elided), &newFlags);
+      (*pNumListed)++;
+      viewIndex++;
+      ListIdsInThreadOrder(threadHdr, msgKey, 2, &viewIndex, pNumListed);
+    }
+    if (*pNumListed < numChildren) {
+      RemoveRows(startOfThreadViewIndex + 1 + *pNumListed,
+                 numChildren - *pNumListed);
+    }
+    return NS_OK;
+  }
 
   numChildren--; // account for the existing thread root
   if (!InsertEmptyRows(viewIndex, numChildren))
@@ -6552,6 +6650,8 @@ NS_IMETHODIMP nsMsgDBView::SetViewFlags(nsMsgViewFlagsTypeValue aViewFlags)
   if (m_viewFlags & nsMsgViewFlagsType::kThreadedDisplay && ! (aViewFlags & nsMsgViewFlagsType::kThreadedDisplay))
   {
     ExpandAll();
+    // Strip thread dummy parent rows now that all real children are expanded.
+    RemoveDummyRows();
     m_sortValid = false; // invalidate the sort so sorting will do something
   }
   m_viewFlags = aViewFlags;
