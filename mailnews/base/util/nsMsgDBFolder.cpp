@@ -2159,8 +2159,16 @@ nsMsgDBFolder::GetStringProperty(const char *propertyName, nsACString& propertyV
     rv = GetFolderCacheElemFromFile(dbPath, getter_AddRefs(cacheElement));
     if (cacheElement)  //try to get from cache
       rv = cacheElement->GetStringProperty(propertyName, propertyValue);
-    if (NS_FAILED(rv))  //if failed, then try to get from db
+    if (NS_FAILED(rv))  //if failed, then try to get from db, usually.
     {
+      if (!strcmp(propertyName, "LastPurgeTime")) {
+        // Don't open DB. propertyValue stays blank and return NS_OK. Goes ahead
+        // and does a check for need to purge. Initial value of LastPurgeTime in
+        // folderCache.json is null or it's not present at all since a purge
+        // check for this folder has yet to occur since cache was initialized,
+        // until now.
+        return NS_OK;
+      }
       nsCOMPtr<nsIDBFolderInfo> folderInfo;
       nsCOMPtr<nsIMsgDatabase> db;
       bool exists;
