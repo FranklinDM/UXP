@@ -133,8 +133,8 @@ pref("mail.imap.filter_on_new", true);
 // is acting as a delegate for that folder, and wishes to use the other users
 // identity when acting on messages in other users folders.
 pref("mail.imap.delegateOtherUsersFolders", false);
-pref("mail.thread_without_re",              false); // if false, only thread by subject if Re:
-pref("mail.strict_threading",               true);  // if true, don't thread by subject at all
+pref("mail.thread_without_re",              true);  // if false, only thread by subject if Re:
+pref("mail.strict_threading",               false); // if true, don't thread by subject at all
 pref("mail.pop3.deleteFromServerOnMove",    false);
 pref("mail.fixed_width_messages",           true);
 pref("mail.citation_color",                 "#000000"); // quoted color
