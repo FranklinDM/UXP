@@ -313,5 +313,4 @@ void SummaryList::Clear()
 {
   mRows.Clear();
   mKeyToIndex.Clear();
-  mMetaRow = nullptr;
 }

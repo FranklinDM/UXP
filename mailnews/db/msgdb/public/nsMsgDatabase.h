@@ -289,7 +289,6 @@ protected:
   nsDBFolderInfo         *m_dbFolderInfo;
   nsMsgKey                m_nextPseudoMsgKey;
   RefPtr<SummaryList>    m_headers;
-  RefPtr<SummaryList>    m_threadsList;
   nsRefPtrHashtable<nsUint32HashKey, SummaryList> m_threadEntries;
   nsRefPtrHashtable<nsCStringHashKey, SummaryList> m_cachedSearches;
   bool                    m_summaryLoaded;

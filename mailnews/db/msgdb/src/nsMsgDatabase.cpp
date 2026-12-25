@@ -1066,7 +1066,6 @@ nsMsgDatabase::~nsMsgDatabase()
 
   NS_IF_RELEASE(m_dbFolderInfo);
   m_headers = nullptr;
-  m_threadsList = nullptr;
   m_threadEntries.Clear();
   m_cachedSearches.Clear();
   m_summaryLoaded = false;
@@ -1245,7 +1244,6 @@ nsresult nsMsgDatabase::OpenSummary(const char *dbName, bool create, bool sync)
 nsresult nsMsgDatabase::LoadFromSummaryFile(nsIFile *aFile)
 {
   m_headers = new SummaryList();
-  m_threadsList = new SummaryList();
   m_threadEntries.Clear();
 
   SummaryHeader h;
@@ -1425,7 +1423,6 @@ NS_IMETHODIMP nsMsgDatabase::ForceClosed()
   ClearCachedObjects(true);
   ClearEnumerators();
   m_headers = nullptr;
-  m_threadsList = nullptr;
   m_threadEntries.Clear();
   m_cachedSearches.Clear();
   m_summaryLoaded = false;
@@ -1532,7 +1529,6 @@ nsresult nsMsgDatabase::InitNewDB()
   dbFolderInfo->SetBooleanProperty(kFixedBadRefThreadingProp, true);
 
   m_headers = new SummaryList();
-  m_threadsList = new SummaryList();
   m_threadEntries.Clear();
   m_dbFolderInfo = dbFolderInfo;
 
@@ -1545,9 +1541,6 @@ nsresult nsMsgDatabase::InitExistingDB()
   nsresult err = NS_OK;
   if (!m_headers) {
     m_headers = new SummaryList();
-  }
-  if (!m_threadsList) {
-    m_threadsList = new SummaryList();
   }
   if (!m_dbFolderInfo) {
     m_dbFolderInfo = new nsDBFolderInfo(this);
@@ -3720,22 +3713,16 @@ nsresult nsMsgDatabase::CreateNewThread(nsMsgKey threadId, const char *subject, 
   }
 
   RefPtr<SummaryList> threadTable = new SummaryList();
-  RefPtr<SummaryEntry> threadRow = new SummaryEntry(threadId);
-  threadRow->Props().SetUInt32("threadId", threadId);
-  if (subject) {
-    threadRow->Props().SetString("subject", nsDependentCString(subject));
-  }
-  threadTable->SetMeta(threadRow);
   m_threadEntries.Put(threadId, threadTable);
-  if (m_threadsList) {
-    m_threadsList->Add(threadRow);
-  }
 
   *pnewThread = new nsMsgThread(this, threadTable);
   if (*pnewThread) {
     (*pnewThread)->SetThreadKey(threadId);
+    if (subject) {
+      (*pnewThread)->SetSubject(nsDependentCString(subject));
+    }
     m_cachedThread = *pnewThread;
-     m_cachedThreadId = threadId;
+    m_cachedThreadId = threadId;
   }
   return NS_OK;
 }
@@ -3772,19 +3759,17 @@ nsIMsgThread *nsMsgDatabase::GetThreadForReference(nsCString &msgID, nsIMsgDBHdr
 
 nsIMsgThread *nsMsgDatabase::GetThreadForSubject(nsCString &subject)
 {
-  if (!m_threadsList || subject.IsEmpty()) {
+  if (subject.IsEmpty()) {
     return nullptr;
   }
-  uint32_t count = m_threadsList->GetCount();
-  for (uint32_t i = 0; i < count; i++) {
-    SummaryEntry *row = m_threadsList->GetAt(i);
-    if (!row) {
+  for (auto iter = m_threadEntries.ConstIter(); !iter.Done(); iter.Next()) {
+    SummaryList *tbl = iter.Data();
+    if (!tbl || tbl->GetCount() == 0) {
       continue;
     }
-    nsCString curSubject;
-    if (NS_SUCCEEDED(row->Props().GetString("subject", curSubject)) &&
-        curSubject.Equals(subject)) {
-      return GetThreadForThreadId(row->GetKey());
+    SummaryEntry *first = tbl->GetAt(0);
+    if (first && first->mSubject.Equals(subject)) {
+      return GetThreadForThreadId(iter.Key());
     }
   }
   return nullptr;

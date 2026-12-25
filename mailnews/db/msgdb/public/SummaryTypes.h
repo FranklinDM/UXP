@@ -274,9 +274,6 @@ public:
   void Move(SummaryEntry* aRow, uint32_t aToIndex);
   void Clear();
 
-  void SetMeta(SummaryEntry* aMetaRow) { mMetaRow = aMetaRow; }
-  SummaryEntry* GetMeta() const { return mMetaRow; }
-
   const nsTArray<RefPtr<SummaryEntry>>& Rows() const { return mRows; }
 
 private:
@@ -284,7 +281,6 @@ private:
 
   nsTArray<RefPtr<SummaryEntry>> mRows;
   nsDataHashtable<nsUint32HashKey, uint32_t> mKeyToIndex;
-  RefPtr<SummaryEntry> mMetaRow;
 };
 
 #endif // _SummaryTypes_H_

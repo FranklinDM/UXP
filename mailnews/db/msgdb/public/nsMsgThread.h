@@ -54,8 +54,8 @@ protected:
   uint32_t             m_numChildren;
   uint32_t             m_numUnreadChildren;
   uint32_t             m_flags;
-  RefPtr<SummaryList> m_entries;
-  RefPtr<SummaryEntry>   m_meta;
+  RefPtr<SummaryList>  m_entries;
+  nsCString            m_subject;
   bool                 m_cachedValuesInitialized;
   nsMsgKey             m_threadRootKey;
   uint32_t             m_newestMsgDate;

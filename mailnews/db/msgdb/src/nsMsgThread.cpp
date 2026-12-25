@@ -7,8 +7,39 @@
 #include "nsMsgDatabase.h"
 #include "nsCOMPtr.h"
 #include "nsMsgThread.h"
+#include "nsIMsgFolderCacheStore.h"
+#include "nsMsgBaseCID.h"
 #include "MailNewsTypes2.h"
 #include "mozilla/DebugOnly.h"
+#include "nsServiceManagerUtils.h"
+#include "prprf.h"
+
+static bool
+BuildThreadFlagsKey(nsMsgDatabase* aSummary,
+                    SummaryList* aEntries,
+                    nsMsgKey aThreadKey,
+                    nsMsgKey aThreadRootKey,
+                    nsACString& aOutKey)
+{
+  if (!aSummary || aSummary->GetDBName().IsEmpty()) {
+    return false;
+  }
+  aOutKey.AssignLiteral("threadFlags:");
+  nsMsgKey rootKey = (aThreadRootKey != nsMsgKey_None) ? aThreadRootKey : aThreadKey;
+  if (aEntries && rootKey != nsMsgKey_None) {
+    SummaryEntry* rootEntry = aEntries->GetEntry(rootKey);
+    if (rootEntry && !rootEntry->mMessageId.IsEmpty()) {
+      aOutKey.Append(rootEntry->mMessageId);
+      return true;
+    }
+  }
+  if (aThreadKey != nsMsgKey_None) {
+    aOutKey.Append('#');
+    aOutKey.AppendInt(aThreadKey);
+    return true;
+  }
+  return false;
+}
 
 NS_IMPL_ISUPPORTS(nsMsgThread, nsIMsgThread)
 
@@ -29,11 +60,6 @@ nsMsgThread::nsMsgThread(nsMsgDatabase *db, SummaryList *table)
     NS_ERROR("no db for thread");
   }
   if (table && db) {
-    m_meta = table->GetMeta();
-    if (!m_meta) {
-      m_meta = new SummaryEntry(0);
-      table->SetMeta(m_meta);
-    }
     InitCachedValues();
   }
 }
@@ -65,27 +91,49 @@ nsMsgThread::~nsMsgThread()
 void nsMsgThread::Clear()
 {
   m_entries = nullptr;
-  m_meta = nullptr;
   m_summary = nullptr;
 }
 
 nsresult nsMsgThread::InitCachedValues()
 {
-  NS_ENSURE_TRUE(m_summary && m_meta, NS_ERROR_INVALID_POINTER);
+  NS_ENSURE_TRUE(m_summary, NS_ERROR_INVALID_POINTER);
 
   if (!m_cachedValuesInitialized) {
-    m_meta->Props().GetUInt32("flags", &m_flags, 0);
-    m_meta->Props().GetUInt32("children", &m_numChildren, 0);
-    m_meta->Props().GetUInt32("threadId", &m_threadKey, nsMsgKey_None);
-    m_meta->Props().GetUInt32("numUnreadChildren", &m_numUnreadChildren, 0);
-    m_meta->Props().GetUInt32("threadRoot", &m_threadRootKey, nsMsgKey_None);
-    m_meta->Props().GetUInt32("threadNewestMsgDate", &m_newestMsgDate, 0);
-    uint32_t rowCount = m_entries ? m_entries->GetCount() : 0;
-    if (m_numChildren > rowCount) {
-      ChangeChildCount((int32_t) rowCount - (int32_t) m_numChildren);
+    m_numChildren = m_entries ? m_entries->GetCount() : 0;
+    m_numUnreadChildren = 0;
+    m_newestMsgDate = 0;
+    if (m_entries) {
+      for (uint32_t i = 0; i < m_numChildren; i++) {
+        SummaryEntry* e = m_entries->GetAt(i);
+        if (!e) {
+          continue;
+        }
+        if (i == 0) {
+          m_threadKey = (e->mThreadId != nsMsgKey_None) ? e->mThreadId : e->GetKey();
+          m_threadRootKey = e->GetKey();
+          m_subject = e->mSubject;
+        }
+        if (!(e->mFlags & nsMsgMessageFlags::Read)) {
+          m_numUnreadChildren++;
+        }
+        if (e->mDateSec > m_newestMsgDate) {
+          m_newestMsgDate = e->mDateSec;
+        }
+      }
     }
-    if ((int32_t) m_numUnreadChildren < 0) {
-      ChangeUnreadChildCount(- (int32_t) m_numUnreadChildren);
+    nsAutoCString flagsKey;
+    if (BuildThreadFlagsKey(m_summary, m_entries, m_threadKey, m_threadRootKey, flagsKey)) {
+      nsCOMPtr<nsIMsgFolderCacheStore> store =
+        do_GetService(NS_MSGFOLDERCACHESTORE_CONTRACTID);
+      if (store) {
+        nsCString val;
+        if (NS_SUCCEEDED(store->GetProperty(m_summary->GetDBName(), flagsKey, val))) {
+          uint32_t cachedFlags = 0;
+          if (PR_sscanf(val.get(), "%u", &cachedFlags) == 1) {
+            m_flags = cachedFlags;
+          }
+        }
+      }
     }
     m_cachedValuesInitialized = true;
   }
@@ -98,44 +146,52 @@ NS_IMETHODIMP nsMsgThread::SetThreadKey(nsMsgKey threadKey)
                "shouldn't be changing thread key");
   m_threadKey = threadKey;
   SetThreadRootKey(threadKey);
-  m_meta->Props().SetUInt32("threadId", threadKey);
   return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::GetThreadKey(nsMsgKey *result)
 {
   NS_ENSURE_ARG_POINTER(result);
-  nsresult res = m_meta->Props().GetUInt32("threadId", &m_threadKey, nsMsgKey_None);
   *result = m_threadKey;
-  return res;
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::GetFlags(uint32_t *result)
 {
   NS_ENSURE_ARG_POINTER(result);
-  nsresult res = m_meta->Props().GetUInt32("flags", &m_flags, 0);
   *result = m_flags;
-  return res;
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::SetFlags(uint32_t flags)
 {
   m_flags = flags;
-  m_meta->Props().SetUInt32("flags", m_flags);
+  nsAutoCString flagsKey;
+  if (BuildThreadFlagsKey(m_summary, m_entries, m_threadKey, m_threadRootKey, flagsKey)) {
+    nsCOMPtr<nsIMsgFolderCacheStore> store =
+      do_GetService(NS_MSGFOLDERCACHESTORE_CONTRACTID);
+    if (store) {
+      if (m_flags != 0) {
+        nsAutoCString s;
+        s.AppendInt(m_flags);
+        store->SetProperty(m_summary->GetDBName(), flagsKey, s);
+      } else {
+        store->SetProperty(m_summary->GetDBName(), flagsKey, EmptyCString());
+      }
+    }
+  }
   return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::SetSubject(const nsACString& aSubject)
 {
-  m_meta->Props().SetString("subject", aSubject);
+  m_subject = aSubject;
   return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgThread::GetSubject(nsACString& aSubject)
 {
-  if (NS_FAILED(m_meta->Props().GetString("subject", aSubject))) {
-    aSubject.Truncate();
-  }
+  aSubject = m_subject;
   return NS_OK;
 }
 
@@ -476,8 +532,8 @@ nsresult nsMsgThread::RemoveChild(nsMsgKey msgKey)
     return NS_ERROR_NULL_POINTER;
   }
   m_entries->Remove(msgKey);
-  if (m_numChildren == 0 && m_summary && m_summary->m_threadsList) {
-    m_summary->m_threadsList->Remove(m_threadKey);
+  if (m_numChildren == 0 && m_summary) {
+    m_summary->m_threadEntries.Remove(m_threadKey);
   }
   return NS_OK;
 }
@@ -921,39 +977,28 @@ NS_IMETHODIMP nsMsgThread::GetRootHdr(int32_t *resultIndex, nsIMsgDBHdr **result
 
 nsresult nsMsgThread::ChangeChildCount(int32_t delta)
 {
-  uint32_t childCount = 0;
-  m_meta->Props().GetUInt32("children", &childCount, 0);
-
-  NS_WARNING_ASSERTION(childCount != 0 || delta > 0, "child count gone negative");
-  childCount += delta;
-
-  NS_WARNING_ASSERTION((int32_t) childCount >= 0, "child count gone to 0 or below");
-  if ((int32_t) childCount < 0) {
+  int32_t childCount = static_cast<int32_t>(m_numChildren) + delta;
+  NS_WARNING_ASSERTION(m_numChildren != 0 || delta > 0, "child count gone negative");
+  if (childCount < 0) {
     childCount = 0;
   }
-
-  m_meta->Props().SetUInt32("children", childCount);
-  m_numChildren = childCount;
+  m_numChildren = static_cast<uint32_t>(childCount);
   return NS_OK;
 }
 
 nsresult nsMsgThread::ChangeUnreadChildCount(int32_t delta)
 {
-  uint32_t childCount = 0;
-  m_meta->Props().GetUInt32("numUnreadChildren", &childCount, 0);
-  childCount += delta;
-  if ((int32_t) childCount < 0) {
+  int32_t childCount = static_cast<int32_t>(m_numUnreadChildren) + delta;
+  if (childCount < 0) {
     childCount = 0;
   }
-  m_meta->Props().SetUInt32("numUnreadChildren", childCount);
-  m_numUnreadChildren = childCount;
+  m_numUnreadChildren = static_cast<uint32_t>(childCount);
   return NS_OK;
 }
 
 nsresult nsMsgThread::SetThreadRootKey(nsMsgKey threadRootKey)
 {
   m_threadRootKey = threadRootKey;
-  m_meta->Props().SetUInt32("threadRoot", threadRootKey);
   return NS_OK;
 }
 
@@ -1128,6 +1173,5 @@ NS_IMETHODIMP nsMsgThread::GetNewestMsgDate(uint32_t *aResult)
 NS_IMETHODIMP nsMsgThread::SetNewestMsgDate(uint32_t aNewestMsgDate)
 {
   m_newestMsgDate = aNewestMsgDate;
-  m_meta->Props().SetUInt32("threadNewestMsgDate", aNewestMsgDate);
   return NS_OK;
 }
