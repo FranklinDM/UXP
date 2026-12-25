@@ -16,9 +16,7 @@ using namespace mozilla::mailnews;
 
 NS_IMPL_ISUPPORTS(nsMsgHdr, nsIMsgDBHdr)
 
-#define CACHED_VALUES_INITED 0x2
 #define REFERENCES_INITED 0x4
-#define THREAD_PARENT_INITED 0x8
 
 nsMsgHdr::nsMsgHdr(nsMsgDatabase *db, SummaryEntry *dbRow)
 {
@@ -48,22 +46,6 @@ void nsMsgHdr::Init()
   m_threadParent = nsMsgKey_None;
 }
 
-nsresult nsMsgHdr::InitCachedValues()
-{
-  if (!m_summary || !m_entry) {
-    return NS_ERROR_NULL_POINTER;
-  }
-
-  if (!(m_initedValues & CACHED_VALUES_INITED)) {
-    m_messageKey = m_entry->GetKey();
-    m_messageSize = m_entry->mSize;
-    Seconds2PRTime(m_entry->mDateSec, &m_date);
-    m_threadId = m_entry->mThreadId;
-    m_initedValues |= CACHED_VALUES_INITED;
-  }
-  return NS_OK;
-}
-
 nsMsgHdr::~nsMsgHdr()
 {
   if (m_entry) {
@@ -86,16 +68,11 @@ NS_IMETHODIMP nsMsgHdr::GetMessageKey(nsMsgKey *result)
 
 NS_IMETHODIMP nsMsgHdr::GetThreadId(nsMsgKey *result)
 {
-
-  if (!(m_initedValues & CACHED_VALUES_INITED))
-    InitCachedValues();
-
-  if (result)
-  {
-    *result = m_threadId;
-    return NS_OK;
+  if (!result) {
+    return NS_ERROR_NULL_POINTER;
   }
-  return NS_ERROR_NULL_POINTER;
+  *result = m_entry ? m_entry->mThreadId : m_threadId;
+  return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgHdr::SetThreadId(nsMsgKey inKey)
@@ -327,10 +304,14 @@ NS_IMETHODIMP nsMsgHdr::GetStringReference(int32_t refNum, nsACString& resultRef
 
 NS_IMETHODIMP nsMsgHdr::GetDate(PRTime *result)
 {
-  if (!(m_initedValues & CACHED_VALUES_INITED))
-    InitCachedValues();
-
-  *result = m_date;
+  if (!result) {
+    return NS_ERROR_NULL_POINTER;
+  }
+  if (m_entry) {
+    Seconds2PRTime(m_entry->mDateSec, result);
+  } else {
+    *result = m_date;
+  }
   return NS_OK;
 }
 
@@ -702,17 +683,15 @@ NS_IMETHODIMP nsMsgHdr::SetThreadParent(nsMsgKey inKey)
   if (m_entry) {
     m_entry->mThreadParent = m_threadParent;
   }
-  m_initedValues |= THREAD_PARENT_INITED;
   return NS_OK;
 }
 
 NS_IMETHODIMP nsMsgHdr::GetThreadParent(nsMsgKey *result)
 {
-  if (!(m_initedValues & THREAD_PARENT_INITED)) {
-    m_threadParent = m_entry ? m_entry->mThreadParent : nsMsgKey_None;
-    m_initedValues |= THREAD_PARENT_INITED;
+  if (!result) {
+    return NS_ERROR_NULL_POINTER;
   }
-  *result = m_threadParent;
+  *result = m_entry ? m_entry->mThreadParent : m_threadParent;
   return NS_OK;
 }
 

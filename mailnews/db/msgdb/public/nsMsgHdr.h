@@ -54,7 +54,6 @@ private:
   virtual ~nsMsgHdr();
 
   void             Init();
-  virtual nsresult InitCachedValues();
 
   bool IsAncestorKilled(uint32_t ancestorsToCheck);
   void ReparentInThread(nsIMsgThread* thread);

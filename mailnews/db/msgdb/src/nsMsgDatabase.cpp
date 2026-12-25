@@ -428,7 +428,6 @@ NS_IMETHODIMP nsMsgDBService::GetOpenDBs(nsIArray **aOpenDBs)
 static bool gGotGlobalPrefs = false;
 static bool gThreadWithoutRe = true;
 static bool gStrictThreading = false;
-static bool gCorrectThreading = false;
 
 void nsMsgDatabase::GetGlobalPrefs()
 {
@@ -436,7 +435,6 @@ void nsMsgDatabase::GetGlobalPrefs()
   {
     GetBoolPref("mail.thread_without_re", &gThreadWithoutRe);
     GetBoolPref("mail.strict_threading", &gStrictThreading);
-    GetBoolPref("mail.correct_threading", &gCorrectThreading);
     gGotGlobalPrefs = true;
   }
 }
@@ -948,8 +946,6 @@ size_t nsMsgDatabase::SizeOfExcludingThis(mozilla::MallocSizeOf aMallocSizeOf) c
     }
   }
   totalSize += headerSize;
-  if (m_msgReferences)
-    totalSize += m_msgReferences->ShallowSizeOfIncludingThis(aMallocSizeOf);
   return totalSize;
 }
 
@@ -1026,8 +1022,8 @@ nsMsgDatabase::nsMsgDatabase()
         m_cachedHeaders(nullptr),
         m_bCacheHeaders(true),
         m_cachedThreadId(nsMsgKey_None),
-        m_msgReferences(nullptr),
         m_cacheSize(kMaxHdrsInCache),
+        m_threadsDirty(false),
         m_summaryDirty(false)
 {
   mMemReporter = new mozilla::mailnews::MsgDBReporter(this);
@@ -1047,10 +1043,6 @@ nsMsgDatabase::~nsMsgDatabase()
   delete m_cachedHeaders;
   delete m_headersInUse;
 
-  if (m_msgReferences) {
-    delete m_msgReferences;
-    m_msgReferences = nullptr;
-  }
 
   MOZ_LOG(DBLog, LogLevel::Info, ("closing database    %s\n",
     (const char*)m_dbName.get()));
@@ -1067,6 +1059,7 @@ nsMsgDatabase::~nsMsgDatabase()
   NS_IF_RELEASE(m_dbFolderInfo);
   m_headers = nullptr;
   m_threadEntries.Clear();
+  m_msgIdToEntry.Clear();
   m_cachedSearches.Clear();
   m_summaryLoaded = false;
   m_ChangeListeners.Clear();
@@ -1281,6 +1274,7 @@ nsresult nsMsgDatabase::LoadFromSummaryFile(nsIFile *aFile)
   }
 
   LoadOfflineOps();
+  RebuildThreads();
 
   m_summaryLoaded = true;
   return NS_OK;
@@ -1424,6 +1418,7 @@ NS_IMETHODIMP nsMsgDatabase::ForceClosed()
   ClearEnumerators();
   m_headers = nullptr;
   m_threadEntries.Clear();
+  m_msgIdToEntry.Clear();
   m_cachedSearches.Clear();
   m_summaryLoaded = false;
 
@@ -1513,8 +1508,6 @@ NS_IMETHODIMP nsMsgDatabase::Close(bool forceCommit /* = TRUE */)
   return CloseSummary(forceCommit);
 }
 
-const char *kFixedBadRefThreadingProp = "fixedBadRefThreading";
-
 // Set up empty tables and folder info for a new summary file.
 nsresult nsMsgDatabase::InitNewDB()
 {
@@ -1526,7 +1519,6 @@ nsresult nsMsgDatabase::InitNewDB()
   dbFolderInfo->InitNew();
   dbFolderInfo->SetVersion(GetCurVersion());
   dbFolderInfo->SetBooleanProperty("forceReparse", false);
-  dbFolderInfo->SetBooleanProperty(kFixedBadRefThreadingProp, true);
 
   m_headers = new SummaryList();
   m_threadEntries.Clear();
@@ -1546,35 +1538,6 @@ nsresult nsMsgDatabase::InitExistingDB()
     m_dbFolderInfo = new nsDBFolderInfo(this);
     NS_ADDREF(m_dbFolderInfo);
     err = m_dbFolderInfo->InitFromExistingDB();
-  }
-  if (NS_SUCCEEDED(err) && m_dbFolderInfo) {
-    bool fixedBadRefThreading = false;
-    m_dbFolderInfo->GetBooleanProperty(kFixedBadRefThreadingProp, false, &fixedBadRefThreading);
-    if (!fixedBadRefThreading) {
-      nsCOMPtr<nsISimpleEnumerator> enumerator;
-      err = EnumerateMessages(getter_AddRefs(enumerator));
-      if (NS_SUCCEEDED(err) && enumerator) {
-        bool hasMore = false;
-        while (NS_SUCCEEDED(err = enumerator->HasMoreElements(&hasMore)) &&
-               hasMore) {
-          nsCOMPtr<nsISupports> supports;
-          err = enumerator->GetNext(getter_AddRefs(supports));
-          NS_ASSERTION(NS_SUCCEEDED(err), "nsMsgDBEnumerator broken");
-          nsCOMPtr<nsIMsgDBHdr> msgHdr = do_QueryInterface(supports);
-          if (msgHdr && NS_SUCCEEDED(err)) {
-            nsCString messageId;
-            nsAutoCString firstReference;
-            msgHdr->GetMessageId(getter_Copies(messageId));
-            msgHdr->GetStringReference(0, firstReference);
-            if (messageId.Equals(firstReference)) {
-              err = NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
-              break;
-            }
-          }
-        }
-      }
-      m_dbFolderInfo->SetBooleanProperty(kFixedBadRefThreadingProp, true);
-    }
   }
   return err;
 }
@@ -1768,9 +1731,6 @@ nsresult nsMsgDatabase::RemoveHeaderFromDB(nsMsgHdr *msgHdr)
   nsresult ret = NS_OK;
 
   RemoveHdrFromCache(msgHdr, nsMsgKey_None);
-  if (UseCorrectThreading()) {
-    RemoveMsgRefsFromHash(msgHdr);
-  }
   SummaryEntry* row = msgHdr->GetEntry();
   if (row && m_headers) {
     m_headers->Remove(row);
@@ -3046,6 +3006,7 @@ NS_IMETHODIMP
 nsMsgDatabase::EnumerateThreads(nsISimpleEnumerator* *result)
 {
   RememberLastUseTime();
+  EnsureThreadsBuilt();
   nsMsgDBThreadEnumerator* e = new nsMsgDBThreadEnumerator(this, nullptr);
   if (e == nullptr)
     return NS_ERROR_OUT_OF_MEMORY;
@@ -3119,11 +3080,8 @@ NS_IMETHODIMP nsMsgDatabase::AddNewHdrToDB(nsIMsgDBHdr *newHdr, bool notify)
     NS_ERROR("adding hdr that already exists");
     return NS_ERROR_FAILURE;
   }
+  m_headers->Add(hdr->GetEntry());
   nsresult err = ThreadNewHdr(hdr, newThread);
-  // we thread header before we add it to the all headers table
-  // so that subject and reference threading will work (otherwise,
-  // when we try to find the first header with the same subject or
-  // reference, we get the new header!)
   if (NS_SUCCEEDED(err))
   {
     nsMsgKey key;
@@ -3150,7 +3108,6 @@ NS_IMETHODIMP nsMsgDatabase::AddNewHdrToDB(nsIMsgDBHdr *newHdr, bool notify)
       m_dbFolderInfo->OnKeyAdded(key);
     }
 
-    m_headers->Add(hdr->GetEntry());
     if (notify)
     {
       nsMsgKey threadParent;
@@ -3158,9 +3115,6 @@ NS_IMETHODIMP nsMsgDatabase::AddNewHdrToDB(nsIMsgDBHdr *newHdr, bool notify)
       newHdr->GetThreadParent(&threadParent);
       NotifyHdrAddedAll(newHdr, threadParent, flags, NULL);
     }
-
-    if (UseCorrectThreading())
-      err = AddMsgRefsToHash(newHdr);
   }
   NS_ASSERTION(NS_SUCCEEDED(err), "error creating thread");
   return err;
@@ -3529,183 +3483,6 @@ bool nsMsgDatabase::UseStrictThreading()
   return gStrictThreading;
 }
 
-// Should we make sure messages are always threaded correctly (see bug 181446)
-bool nsMsgDatabase::UseCorrectThreading()
-{
-  GetGlobalPrefs();
-  return gCorrectThreading;
-}
-
-// adapted from removed PL_DHashFreeStringKey
-static void
-msg_DHashFreeStringKey(PLDHashTable* aTable, PLDHashEntryHdr* aEntry)
-{
-  const PLDHashEntryStub* stub = (const PLDHashEntryStub*)aEntry;
-  free((void*)stub->key);
-  PLDHashTable::ClearEntryStub(aTable, aEntry);
-}
-
-PLDHashTableOps nsMsgDatabase::gRefHashTableOps =
-{
-  PLDHashTable::HashStringKey,
-  PLDHashTable::MatchStringKey,
-  PLDHashTable::MoveEntryStub,
-  msg_DHashFreeStringKey,
-  nullptr
-};
-
-nsresult nsMsgDatabase::GetRefFromHash(nsCString &reference, nsMsgKey *threadId)
-{
-  // Initialize the reference hash
-  if (!m_msgReferences)
-  {
-    nsresult rv = InitRefHash();
-    if (NS_FAILED(rv))
-      return rv;
-  }
-
-  // Find reference from the hash
-  PLDHashEntryHdr *entry =
-    m_msgReferences->Search((const void *) reference.get());
-  if (entry)
-  {
-    RefHashElement *element = static_cast<RefHashElement *>(entry);
-    *threadId = element->mThreadId;
-    return NS_OK;
-  }
-
-  return NS_ERROR_FAILURE;
-}
-
-nsresult nsMsgDatabase::AddRefToHash(nsCString &reference, nsMsgKey threadId)
-{
-  if (m_msgReferences)
-  {
-    PLDHashEntryHdr *entry = m_msgReferences->Add((void *) reference.get(), mozilla::fallible);
-    if (!entry)
-      return NS_ERROR_OUT_OF_MEMORY; // XXX out of memory
-
-    RefHashElement *element = static_cast<RefHashElement *>(entry);
-    if (!element->mRef)
-    {
-      element->mRef = ToNewCString(reference);  // Will be freed in msg_DHashFreeStringKey()
-      element->mThreadId = threadId;
-      element->mCount = 1;
-    }
-    else
-      element->mCount++;
-  }
-
-  return NS_OK;
-}
-
-nsresult nsMsgDatabase::AddMsgRefsToHash(nsIMsgDBHdr *msgHdr)
-{
-  uint16_t numReferences = 0;
-  nsMsgKey threadId;
-  nsresult rv = NS_OK;
-
-  msgHdr->GetThreadId(&threadId);
-  msgHdr->GetNumReferences(&numReferences);
-
-  for (int32_t i = 0; i < numReferences; i++)
-  {
-    nsAutoCString reference;
-    
-    msgHdr->GetStringReference(i, reference);
-    if (reference.IsEmpty())
-      break;
-
-    rv = AddRefToHash(reference, threadId);
-    if (NS_FAILED(rv))
-      break;
-  }
-
-  return rv;
-}
-
-nsresult nsMsgDatabase::RemoveRefFromHash(nsCString &reference)
-{
-  if (m_msgReferences)
-  {
-    PLDHashEntryHdr *entry =
-     m_msgReferences->Search((const void *) reference.get());
-    if (entry)
-    {
-      RefHashElement *element = static_cast<RefHashElement *>(entry);
-      if (--element->mCount == 0)
-        m_msgReferences->Remove((void *) reference.get());
-    }
-  }
-  return NS_OK;
-}
-
-// Filter only messages with one or more references
-nsresult nsMsgDatabase::RemoveMsgRefsFromHash(nsIMsgDBHdr *msgHdr)
-{
-  uint16_t numReferences = 0;
-  nsresult rv = NS_OK;
-
-  msgHdr->GetNumReferences(&numReferences);
-
-  for (int32_t i = 0; i < numReferences; i++)
-  {
-    nsAutoCString reference;
-    
-    msgHdr->GetStringReference(i, reference);
-    if (reference.IsEmpty())
-      break;
-
-    rv = RemoveRefFromHash(reference);
-    if (NS_FAILED(rv))
-      break;
-  }
-
-  return rv;
-}
-
-static nsresult nsReferencesOnlyFilter(nsIMsgDBHdr *msg, void *closure)
-{
-  uint16_t numReferences = 0;
-  msg->GetNumReferences(&numReferences);
-  return (numReferences) ? NS_OK : NS_ERROR_FAILURE;
-}
-
-nsresult nsMsgDatabase::InitRefHash()
-{
-  // Delete an existing table just in case
-  if (m_msgReferences)
-    delete m_msgReferences;
-
-  // Create new table
-  m_msgReferences = new PLDHashTable(&gRefHashTableOps, sizeof(struct RefHashElement), MSG_HASH_SIZE);
-  if (!m_msgReferences)
-    return NS_ERROR_OUT_OF_MEMORY;
-
-  // Create enumerator to go through all messages with references
-  nsCOMPtr <nsISimpleEnumerator> enumerator;
-  enumerator = new nsMsgDBEnumerator(this, m_headers, nsReferencesOnlyFilter, nullptr);
-  if (enumerator == nullptr)
-    return NS_ERROR_OUT_OF_MEMORY;
-
-  // Populate table with references of existing messages
-  bool hasMore;
-  nsresult rv = NS_OK;
-  while (NS_SUCCEEDED(rv = enumerator->HasMoreElements(&hasMore)) && hasMore)
-  {
-    nsCOMPtr <nsISupports> supports;
-    rv = enumerator->GetNext(getter_AddRefs(supports));
-    NS_ASSERTION(NS_SUCCEEDED(rv), "nsMsgDBEnumerator broken");
-    nsCOMPtr <nsIMsgDBHdr> msgHdr = do_QueryInterface(supports);
-    if (msgHdr && NS_SUCCEEDED(rv))
-      rv = AddMsgRefsToHash(msgHdr);
-    if (NS_FAILED(rv))
-      break;
-  }
-
-  return rv;
-}
-
 nsresult nsMsgDatabase::CreateNewThread(nsMsgKey threadId, const char *subject, nsMsgThread **pnewThread)
 {
   if (!pnewThread) {
@@ -3728,169 +3505,27 @@ nsresult nsMsgDatabase::CreateNewThread(nsMsgKey threadId, const char *subject, 
 }
 
 
-nsIMsgThread *nsMsgDatabase::GetThreadForReference(nsCString &msgID, nsIMsgDBHdr **pMsgHdr)
-{
-  nsMsgKey threadId;
-  nsIMsgDBHdr  *msgHdr = nullptr;
-  GetMsgHdrForMessageID(msgID.get(), &msgHdr);
-  nsIMsgThread *thread = NULL;
-
-  if (msgHdr != NULL)
-  {
-    if (NS_SUCCEEDED(msgHdr->GetThreadId(&threadId)))
-    {
-      // find thread header for header whose message id we matched.
-      thread = GetThreadForThreadId(threadId);
-    }
-    if (pMsgHdr)
-      *pMsgHdr = msgHdr;
-    else
-      msgHdr->Release();
-  }
-  // Referenced message not found, check if there are messages that reference same message
-  else if (UseCorrectThreading())
-  {
-	if (NS_SUCCEEDED(GetRefFromHash(msgID, &threadId)))
-	  thread = GetThreadForThreadId(threadId);
-  }
-
-  return thread;
-}
-
-nsIMsgThread *nsMsgDatabase::GetThreadForSubject(nsCString &subject)
-{
-  if (subject.IsEmpty()) {
-    return nullptr;
-  }
-  for (auto iter = m_threadEntries.ConstIter(); !iter.Done(); iter.Next()) {
-    SummaryList *tbl = iter.Data();
-    if (!tbl || tbl->GetCount() == 0) {
-      continue;
-    }
-    SummaryEntry *first = tbl->GetAt(0);
-    if (first && first->mSubject.Equals(subject)) {
-      return GetThreadForThreadId(iter.Key());
-    }
-  }
-  return nullptr;
-}
-
-// Returns thread that contains a message that references the passed message ID
-nsIMsgThread *nsMsgDatabase::GetThreadForMessageId(nsCString &msgId)
-{
-  nsIMsgThread *thread = NULL;
-  nsMsgKey threadId;
-  
-  if (NS_SUCCEEDED(GetRefFromHash(msgId, &threadId)))
-    thread = GetThreadForThreadId(threadId);
-
-  return thread;
-}
-
 nsresult nsMsgDatabase::ThreadNewHdr(nsMsgHdr* newHdr, bool &newThread)
 {
-  nsresult result=NS_ERROR_UNEXPECTED;
-  nsCOMPtr <nsIMsgThread> thread;
-  nsCOMPtr <nsIMsgDBHdr> replyToHdr;
-  nsMsgKey threadId = nsMsgKey_None, newHdrKey;
-
-  if (!newHdr)
+  if (!newHdr) {
     return NS_ERROR_NULL_POINTER;
+  }
 
-  newHdr->SetThreadParent(nsMsgKey_None); // if we're undoing, could have a thread parent
-  uint16_t numReferences = 0;
-  uint32_t newHdrFlags = 0;
+  SummaryEntry* entry = newHdr->GetEntry();
+  if (entry && ThreadSingleEntry(entry)) {
+    newThread = (entry->mThreadId == entry->GetKey());
+    return NS_OK;
+  }
 
-  // use raw flags instead of GetFlags, because GetFlags will
-  // pay attention to what's in m_newSet, and this new hdr isn't
-  // in m_newSet yet.
-  newHdr->GetRawFlags(&newHdrFlags);
-  newHdr->GetNumReferences(&numReferences);
+  // Fallback for initial empty/dirty bulk loads: defer full thread rebuild until
+  // threads are queried so bulk inserts stay O(N).
+  nsMsgKey newHdrKey = nsMsgKey_None;
   newHdr->GetMessageKey(&newHdrKey);
-
-  // try reference threading first
-  for (int32_t i = numReferences - 1; i >= 0;  i--)
-  {
-    nsAutoCString reference;
-
-    newHdr->GetStringReference(i, reference);
-    // first reference we have hdr for is best top-level hdr.
-    // but we have to handle case of promoting new header to top-level
-    // in case the top-level header comes after a reply.
-
-    if (reference.IsEmpty())
-      break;
-
-    thread = dont_AddRef(GetThreadForReference(reference, getter_AddRefs(replyToHdr))) ;
-    if (thread)
-    {
-      if (replyToHdr)
-      {
-        nsMsgKey replyToKey;
-        replyToHdr->GetMessageKey(&replyToKey);
-        // message claims to be a reply to itself - ignore that since it leads to corrupt threading.
-        if (replyToKey == newHdrKey)
-        {
-          // bad references - throw them all away.
-          newHdr->SetMessageId("");
-          thread = nullptr;
-          break;
-        }
-      }
-      thread->GetThreadKey(&threadId);
-      newHdr->SetThreadId(threadId);
-      result = AddToThread(newHdr, thread, replyToHdr, true);
-      break;
-    }
-  }
-  // if user hasn't said "only thread by ref headers", thread by subject
-  if (!thread && !UseStrictThreading())
-  {
-    // try subject threading if we couldn't find a reference and the subject starts with Re:
-    nsCString subject;
-    newHdr->GetSubject(getter_Copies(subject));
-    if (ThreadBySubjectWithoutRe() || (newHdrFlags & nsMsgMessageFlags::HasRe))
-    {
-      nsAutoCString cSubject(subject);
-      thread = dont_AddRef(GetThreadForSubject(cSubject));
-      if(thread)
-      {
-        thread->GetThreadKey(&threadId);
-        newHdr->SetThreadId(threadId);
-        //TRACE("threading based on subject %s\n", (const char *) msgHdr->m_subject);
-        // if we move this and do subject threading after, ref threading,
-        // don't thread within children, since we know it won't work. But for now, pass TRUE.
-        result = AddToThread(newHdr, thread, nullptr, true);
-      }
-    }
-  }
-
-  // Check if this is a new parent to an existing message (that has a reference to this message)
-  if (!thread && UseCorrectThreading())
-  {
-    nsCString msgId;
-    newHdr->GetMessageId(getter_Copies(msgId));
-
-    thread = dont_AddRef(GetThreadForMessageId(msgId));
-    if (thread)
-    {
-      thread->GetThreadKey(&threadId);
-      newHdr->SetThreadId(threadId);
-      result = AddToThread(newHdr, thread, nullptr, true);
-    }
-  }
-
-  if (!thread)
-  {
-    // Not a parent or child, make it a new thread for now
-    result = AddNewThread(newHdr);
-    newThread = true;
-  }
-  else
-  {
-    newThread = false;
-  }
-  return result;
+  newHdr->SetThreadId(newHdrKey);
+  newHdr->SetThreadParent(nsMsgKey_None);
+  m_threadsDirty = true;
+  newThread = true;
+  return NS_OK;
 }
 
 nsresult nsMsgDatabase::AddToThread(nsMsgHdr *newHdr, nsIMsgThread *thread, nsIMsgDBHdr *inReplyTo, bool threadInThread)
@@ -3899,12 +3534,6 @@ nsresult nsMsgDatabase::AddToThread(nsMsgHdr *newHdr, nsIMsgThread *thread, nsIM
   nsCOMPtr <nsIDBChangeAnnouncer> announcer = do_QueryInterface(this);
 
   return thread->AddChild(newHdr, inReplyTo, threadInThread, announcer);
-}
-
-nsMsgHdr * nsMsgDatabase::GetMsgHdrForReference(nsCString &reference)
-{
-  NS_ASSERTION(false, "not implemented yet.");
-  return nullptr;
 }
 
 NS_IMETHODIMP nsMsgDatabase::GetMsgHdrForMessageID(const char *aMsgID, nsIMsgDBHdr **aHdr)
@@ -3970,6 +3599,7 @@ NS_IMETHODIMP nsMsgDatabase::GetThreadContainingMsgHdr(nsIMsgDBHdr *msgHdr, nsIM
   NS_ENSURE_ARG_POINTER(result);
 
   *result = nullptr;
+  EnsureThreadsBuilt();
   nsMsgKey threadId = nsMsgKey_None;
   (void)msgHdr->GetThreadId(&threadId);
   if (threadId != nsMsgKey_None)
@@ -3992,6 +3622,7 @@ NS_IMETHODIMP nsMsgDatabase::GetThreadContainingMsgHdr(nsIMsgDBHdr *msgHdr, nsIM
 nsresult nsMsgDatabase::GetThreadForMsgKey(nsMsgKey msgKey, nsIMsgThread **aResult)
 {
   NS_ENSURE_ARG_POINTER(aResult);
+  EnsureThreadsBuilt();
 
   nsCOMPtr <nsIMsgDBHdr> msg;
   nsresult rv = GetMsgHdrForKey(msgKey, getter_AddRefs(msg));
@@ -4005,6 +3636,7 @@ nsresult nsMsgDatabase::GetThreadForMsgKey(nsMsgKey msgKey, nsIMsgThread **aResu
 // caller needs to unrefer.
 nsIMsgThread *  nsMsgDatabase::GetThreadForThreadId(nsMsgKey threadId)
 {
+  EnsureThreadsBuilt();
 
   nsIMsgThread *retThread = (threadId == m_cachedThreadId && m_cachedThread) ?
     m_cachedThread.get() : FindExistingThread(threadId);

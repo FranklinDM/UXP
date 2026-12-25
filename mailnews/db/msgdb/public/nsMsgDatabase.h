@@ -223,17 +223,12 @@ protected:
   nsresult        GetIntPref(const char *prefName, int32_t *result);
   virtual void    GetGlobalPrefs();
     // retrieval methods
-  nsIMsgThread *  GetThreadForReference(nsCString &msgID, nsIMsgDBHdr **pMsgHdr);
-  nsIMsgThread *  GetThreadForSubject(nsCString &subject);
-  nsIMsgThread *  GetThreadForMessageId(nsCString &msgId);
   nsIMsgThread *  GetThreadForThreadId(nsMsgKey threadId);
-  nsMsgHdr     *  GetMsgHdrForReference(nsCString &reference);
   nsIMsgDBHdr  *  GetMsgHdrForSubject(nsCString &subject);
   // threading interfaces
   virtual nsresult CreateNewThread(nsMsgKey key, const char *subject, nsMsgThread **newThread);
   virtual bool    ThreadBySubjectWithoutRe();
   virtual bool    UseStrictThreading();
-  virtual bool    UseCorrectThreading();
   virtual nsresult ThreadNewHdr(nsMsgHdr* hdr, bool &newThread);
   virtual nsresult AddNewThread(nsMsgHdr *msgHdr);
   virtual nsresult AddToThread(nsMsgHdr *newHdr, nsIMsgThread *thread, nsIMsgDBHdr *pMsgHdr, bool threadInThread);
@@ -277,6 +272,11 @@ protected:
   virtual nsresult      InitNewDB();
   nsresult              LoadFromSummaryFile(nsIFile *aFile);
   nsresult              SaveToSummaryFile();
+  nsresult              RebuildThreads();
+  void                  EnsureThreadsBuilt();
+  bool                  ThreadSingleEntry(SummaryEntry* aEntry);
+  bool                  m_threadsDirty;
+  nsDataHashtable<nsCStringHashKey, SummaryEntry*> m_msgIdToEntry;
   bool                  m_summaryDirty;
   nsCOMPtr<nsITimer>    m_flushTimer;
   void                  CancelFlushTimer();
@@ -339,21 +339,6 @@ protected:
   bool          m_bCacheHeaders;
   nsMsgKey  m_cachedThreadId;
   nsCOMPtr <nsIMsgThread> m_cachedThread;
-
-  // Message reference hash table
-  static PLDHashTableOps gRefHashTableOps;
-  struct RefHashElement : public PLDHashEntryHdr {
-    const char     *mRef;       // Hash entry key, must come first
-    nsMsgKey        mThreadId;
-    uint32_t        mCount;
-  };
-  PLDHashTable *m_msgReferences;
-  nsresult GetRefFromHash(nsCString &reference, nsMsgKey *threadId);
-  nsresult AddRefToHash(nsCString &reference, nsMsgKey threadId);
-  nsresult AddMsgRefsToHash(nsIMsgDBHdr *msgHdr);
-  nsresult RemoveRefFromHash(nsCString &reference);
-  nsresult RemoveMsgRefsFromHash(nsIMsgDBHdr *msgHdr);
-  nsresult InitRefHash();
 
   // not-reference holding array of enumerators we've handed out.
   // If a db goes away, it will clean up the outstanding enumerators.
