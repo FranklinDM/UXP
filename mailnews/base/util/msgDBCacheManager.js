@@ -128,9 +128,10 @@ var msgDBCacheManager =
     let dbs = [];
     for (let i = 0; i < cachedDBs.length; i++) {
       let db = cachedDBs.queryElementAt(i, Ci.nsIMsgDatabase);
-      if (!db.folder.databaseOpen) {
-        // The DB isn't really open anymore.
-        log.debug("Skipping, DB not open for folder: " + db.folder.name);
+      if (!db.folder || !db.folder.databaseOpen) {
+        // The DB isn't really open anymore (or has no folder attached).
+        log.debug("Skipping, DB not open for folder: " +
+                  (db.folder ? db.folder.name : "<none>"));
         numClosing++;
         continue;
       }
