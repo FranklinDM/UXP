@@ -27,17 +27,14 @@ public:
     nsIFile* aSummaryFile,
     SummaryHeader& aHeader,
     SummaryPropertyBag& aFolderInfo,
-    SummaryList* aHeaders,
-    SummaryList* aThreadsList,
-    nsRefPtrHashtable<nsUint32HashKey, SummaryList>& aThreadEntries);
+    SummaryList* aHeaders);
 
   // Atomically write all sections directly from in-memory structures.
   static nsresult WriteFile(
     nsIFile* aSummaryFile,
     const SummaryHeader& aHeader,
     const SummaryPropertyBag& aFolderInfo,
-    const SummaryList* aHeaders,
-    const nsRefPtrHashtable<nsUint32HashKey, SummaryList>& aThreadEntries);
+    const SummaryList* aHeaders);
 };
 
 #endif // _SummaryFile_H_

@@ -1251,7 +1251,7 @@ nsresult nsMsgDatabase::LoadFromSummaryFile(nsIFile *aFile)
   SummaryHeader h;
   SummaryPropertyBag folderInfoProps;
   nsresult rv = SummaryFile::ReadFile(
-    aFile, h, folderInfoProps, m_headers, m_threadsList, m_threadEntries);
+    aFile, h, folderInfoProps, m_headers);
   if (NS_FAILED(rv)) {
     return rv;
   }
@@ -1361,7 +1361,7 @@ nsresult nsMsgDatabase::SaveToSummaryFile()
   SaveOfflineOps();
 
   return SummaryFile::WriteFile(
-    dbFile, h, folderInfoProps, m_headers, m_threadEntries);
+    dbFile, h, folderInfoProps, m_headers);
 }
 
 SummaryEntry* nsMsgDatabase::FindRowByProp(const char *aPropName, const nsACString &aValue)
@@ -1516,17 +1516,6 @@ NS_IMETHODIMP nsMsgDatabase::Close(bool forceCommit /* = TRUE */)
   return CloseSummary(forceCommit);
 }
 
-const char *kThreadTableKind = "ns:msg:db:table:kind:thread";
-const char *kThreadHdrsScope = "ns:msg:db:row:scope:threads:all"; // scope for all threads table
-const char *kAllThreadsTableKind = "ns:msg:db:table:kind:allthreads"; // kind for table of all threads
-const char *kThreadFlagsColumnName = "threadFlags";
-const char *kThreadIdColumnName = "threadId";
-const char *kThreadChildrenColumnName = "children";
-const char *kThreadUnreadChildrenColumnName = "unreadChildren";
-const char *kThreadSubjectColumnName = "threadSubject";
-const char *kThreadParentColumnName = "threadParent";
-const char *kThreadRootColumnName = "threadRoot";
-const char *kThreadNewestMsgDateColumnName = "threadNewestMsgDate";
 const char *kFixedBadRefThreadingProp = "fixedBadRefThreading";
 
 // Set up empty tables and folder info for a new summary file.

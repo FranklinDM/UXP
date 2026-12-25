@@ -19,7 +19,7 @@
 // Magic header line identifying the mail summary file format.
 static constexpr char kSummaryFileMagic[] = "# Netscape folder cache\r\n";
 static constexpr size_t kSummaryFileMagicLen = sizeof(kSummaryFileMagic) - 1;
-static constexpr uint32_t kSummaryFileVersion = 7;
+static constexpr uint32_t kSummaryFileVersion = 8;
 
 // Sanity bounds to protect against truncated or corrupt summary files.
 static constexpr uint32_t kSummaryMaxStringLen = 16 * 1024 * 1024;
@@ -97,7 +97,6 @@ struct SummaryHeader
   uint32_t mFolderInfoOffset;
   uint32_t mStringTableOffset;
   uint32_t mMsgSectionOffset;
-  uint32_t mThreadSectionOffset;
 
   SummaryHeader()
     : mHeaderSize(0), mFolderSize(0), mFolderDate(0),
@@ -106,7 +105,7 @@ struct SummaryHeader
       mFolderFlags(0), mHighWaterKey(0), mImapUidValidity(0),
       mExpiredMark(0), mHierDelim(0), mReserved(0),
       mFolderInfoOffset(0), mStringTableOffset(0),
-      mMsgSectionOffset(0), mThreadSectionOffset(0)
+      mMsgSectionOffset(0)
   {
   }
 };

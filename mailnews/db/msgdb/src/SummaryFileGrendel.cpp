@@ -36,8 +36,7 @@ static constexpr uint32_t kFixedHeaderBytes =
   2 + // mReserved
   4 + // mFolderInfoOffset
   4 + // mStringTableOffset
-  4 + // mMsgSectionOffset
-  4;  // mThreadSectionOffset
+  4;  // mMsgSectionOffset
 
 class BufReader
 {
@@ -240,8 +239,7 @@ static bool ReadHeader(BufReader& r, SummaryHeader& h)
       !r.ReadU16(h.mReserved) ||
       !r.ReadU32(h.mFolderInfoOffset) ||
       !r.ReadU32(h.mStringTableOffset) ||
-      !r.ReadU32(h.mMsgSectionOffset) ||
-      !r.ReadU32(h.mThreadSectionOffset)) {
+      !r.ReadU32(h.mMsgSectionOffset)) {
     return false;
   }
   h.mImapUidValidity = static_cast<int32_t>(uidValidity);
@@ -356,13 +354,10 @@ nsresult SummaryFile::ReadFile(
   nsIFile* aSummaryFile,
   SummaryHeader& aHeader,
   SummaryPropertyBag& aFolderInfo,
-  SummaryList* aHeaders,
-  SummaryList* aThreadsList,
-  nsRefPtrHashtable<nsUint32HashKey, SummaryList>& aThreadEntries)
+  SummaryList* aHeaders)
 {
   NS_ENSURE_ARG_POINTER(aSummaryFile);
   NS_ENSURE_ARG_POINTER(aHeaders);
-  NS_ENSURE_ARG_POINTER(aThreadsList);
 
   nsCString raw;
   nsresult rv = ReadEntireFile(aSummaryFile, raw);
@@ -403,8 +398,6 @@ nsresult SummaryFile::ReadFile(
   }
   for (uint32_t i = 0; i < msgCount; i++) {
     uint32_t key = 0;
-    uint32_t threadId = 0;
-    uint32_t threadParent = 0;
     uint32_t authorIdx = 0;
     uint32_t recipIdx = 0;
     uint32_t subjIdx = 0;
@@ -424,8 +417,6 @@ nsresult SummaryFile::ReadFile(
     uint32_t label = 0;
 
     if (!r.ReadU32(key) ||
-        !r.ReadU32(threadId) ||
-        !r.ReadU32(threadParent) ||
         !r.ReadIndex(shortStr, authorIdx) ||
         !r.ReadIndex(shortStr, recipIdx) ||
         !r.ReadIndex(shortStr, subjIdx) ||
@@ -447,8 +438,6 @@ nsresult SummaryFile::ReadFile(
     }
 
     RefPtr<SummaryEntry> entry = new SummaryEntry(key);
-    entry->mThreadId = threadId;
-    entry->mThreadParent = threadParent;
     entry->mSender = strTable.Get(authorIdx);
     entry->mRecipients = strTable.Get(recipIdx);
     entry->mSubject = strTable.Get(subjIdx);
@@ -473,45 +462,6 @@ nsresult SummaryFile::ReadFile(
     aHeaders->Add(entry);
   }
 
-  // THREAD_SECTION
-  uint32_t threadCount = 0;
-  if (!r.Seek(h.mThreadSectionOffset) || !r.ReadU32(threadCount) || threadCount > kSummaryMaxTableCount) {
-    return NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
-  }
-  for (uint32_t i = 0; i < threadCount; i++) {
-    uint32_t threadKey = 0;
-    uint32_t memberCount = 0;
-    if (!r.ReadU32(threadKey) ||
-        !r.ReadU32(memberCount) ||
-        memberCount > kSummaryMaxTableCount) {
-      return NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
-    }
-
-    RefPtr<SummaryList> tbl = new SummaryList();
-    RefPtr<SummaryEntry> meta = new SummaryEntry(threadKey);
-    nsTArray<uint32_t> memberKeys;
-    memberKeys.SetCapacity(memberCount);
-    for (uint32_t j = 0; j < memberCount; j++) {
-      uint32_t mk = 0;
-      if (!r.ReadU32(mk)) {
-        return NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
-      }
-      memberKeys.AppendElement(mk);
-    }
-    if (!ReadPropertyBag(r, meta->Props())) {
-      return NS_MSG_ERROR_FOLDER_SUMMARY_OUT_OF_DATE;
-    }
-    tbl->SetMeta(meta);
-    for (size_t j = 0; j < memberKeys.Length(); j++) {
-      SummaryEntry* msgRow = aHeaders->GetEntry(memberKeys[j]);
-      if (msgRow) {
-        tbl->Add(msgRow);
-      }
-    }
-    aThreadEntries.Put(threadKey, tbl);
-    aThreadsList->Add(meta);
-  }
-
   return NS_OK;
 }
 
@@ -520,8 +470,7 @@ nsresult SummaryFile::WriteFile(
   nsIFile* aSummaryFile,
   const SummaryHeader& aHeader,
   const SummaryPropertyBag& aFolderInfo,
-  const SummaryList* aHeaders,
-  const nsRefPtrHashtable<nsUint32HashKey, SummaryList>& aThreadEntries)
+  const SummaryList* aHeaders)
 {
   NS_ENSURE_ARG_POINTER(aSummaryFile);
 
@@ -590,7 +539,6 @@ nsresult SummaryFile::WriteFile(
   const size_t offFolderInfo = w.Pos();  w.WriteU32(0);
   const size_t offStringTbl  = w.Pos();  w.WriteU32(0);
   const size_t offMsgSec     = w.Pos();  w.WriteU32(0);
-  const size_t offThreadSec  = w.Pos();  w.WriteU32(0);
   MOZ_ASSERT(w.Pos() - headerStart == kFixedHeaderBytes);
 
   // FOLDER_INFO
@@ -611,8 +559,6 @@ nsresult SummaryFile::WriteFile(
     const InternedMsg& im = interned[i];
     const SummaryEntry* e = im.entry;
     w.WriteU32(e->GetKey());
-    w.WriteU32(e->mThreadId);
-    w.WriteU32(e->mThreadParent);
     w.WriteIndex(shortStr, im.authorIdx);
     w.WriteIndex(shortStr, im.recipIdx);
     w.WriteIndex(shortStr, im.subjIdx);
@@ -631,36 +577,6 @@ nsresult SummaryFile::WriteFile(
     w.WriteU8(static_cast<uint8_t>(e->mPriority));
     w.WriteU32(e->mLabel);
     WritePropertyBag(w, e->Props());
-  }
-
-  // THREAD_SECTION
-  w.PatchU32(offThreadSec, static_cast<uint32_t>(w.Pos()));
-  uint32_t threadCount = 0;
-  for (auto iter = aThreadEntries.ConstIter(); !iter.Done(); iter.Next()) {
-    SummaryList* tbl = iter.Data();
-    if (tbl && tbl->GetCount() > 0) {
-      threadCount++;
-    }
-  }
-  w.WriteU32(threadCount);
-  for (auto iter = aThreadEntries.ConstIter(); !iter.Done(); iter.Next()) {
-    SummaryList* tbl = iter.Data();
-    if (!tbl || tbl->GetCount() == 0) {
-      continue;
-    }
-    w.WriteU32(iter.Key());
-    uint32_t mc = tbl->GetCount();
-    w.WriteU32(mc);
-    for (uint32_t j = 0; j < mc; j++) {
-      SummaryEntry* mr = tbl->GetAt(j);
-      w.WriteU32(mr ? mr->GetKey() : 0);
-    }
-    SummaryEntry* meta = tbl->GetMeta();
-    if (meta) {
-      WritePropertyBag(w, meta->Props());
-    } else {
-      w.WriteU32(0);
-    }
   }
 
   nsCOMPtr<nsIOutputStream> outStream;
