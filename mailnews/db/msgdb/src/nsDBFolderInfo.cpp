@@ -617,13 +617,20 @@ static nsresult GetViewSortPref(nsMsgDatabase* aSummary,
 
 static nsresult SetViewSortPref(nsMsgDatabase* aSummary,
                                 const char* aKey,
-                                uint32_t aValue)
+                                uint32_t aValue,
+                                uint32_t aDefault)
 {
   if (aSummary && !aSummary->GetDBName().IsEmpty()) {
     nsresult rv = NS_OK;
     nsCOMPtr<nsIMsgFolderCacheStore> store =
       do_GetService(NS_MSGFOLDERCACHESTORE_CONTRACTID, &rv);
     if (NS_SUCCEEDED(rv) && store) {
+      nsCString existing;
+      bool hasExisting = NS_SUCCEEDED(
+        store->GetProperty(aSummary->GetDBName(), nsDependentCString(aKey), existing));
+      if (!hasExisting && aValue == aDefault) {
+        return NS_OK;
+      }
       nsAutoCString s;
       s.AppendInt(aValue);
       store->SetProperty(aSummary->GetDBName(), nsDependentCString(aKey), s);
@@ -642,7 +649,8 @@ NS_IMETHODIMP nsDBFolderInfo::GetViewType(nsMsgViewTypeValue *aViewType)
 }
 NS_IMETHODIMP nsDBFolderInfo::SetViewType(nsMsgViewTypeValue aViewType)
 {
-  return SetViewSortPref(m_summary, "viewType", static_cast<uint32_t>(aViewType));
+  return SetViewSortPref(m_summary, "viewType", static_cast<uint32_t>(aViewType),
+                         static_cast<uint32_t>(nsMsgViewType::eShowAllThreads));
 }
 
 /* attribute nsMsgViewFlagsTypeValue viewFlags; */
@@ -659,7 +667,10 @@ NS_IMETHODIMP nsDBFolderInfo::GetViewFlags(nsMsgViewFlagsTypeValue *aViewFlags)
 }
 NS_IMETHODIMP nsDBFolderInfo::SetViewFlags(nsMsgViewFlagsTypeValue aViewFlags)
 {
-  return SetViewSortPref(m_summary, "viewFlags", static_cast<uint32_t>(aViewFlags));
+  nsMsgViewFlagsTypeValue defaultViewFlags = 0;
+  m_summary->GetDefaultViewFlags(&defaultViewFlags);
+  return SetViewSortPref(m_summary, "viewFlags", static_cast<uint32_t>(aViewFlags),
+                         static_cast<uint32_t>(defaultViewFlags));
 }
 
 /* attribute nsMsgViewSortTypeValue sortType; */
@@ -676,7 +687,10 @@ NS_IMETHODIMP nsDBFolderInfo::GetSortType(nsMsgViewSortTypeValue *aSortType)
 }
 NS_IMETHODIMP nsDBFolderInfo::SetSortType(nsMsgViewSortTypeValue aSortType)
 {
-  return SetViewSortPref(m_summary, "sortType", static_cast<uint32_t>(aSortType));
+  nsMsgViewSortTypeValue defaultSortType = 0;
+  m_summary->GetDefaultSortType(&defaultSortType);
+  return SetViewSortPref(m_summary, "sortType", static_cast<uint32_t>(aSortType),
+                         static_cast<uint32_t>(defaultSortType));
 }
 
 /* attribute nsMsgViewSortOrderValue sortOrder; */
@@ -694,7 +708,10 @@ NS_IMETHODIMP nsDBFolderInfo::GetSortOrder(nsMsgViewSortOrderValue *aSortOrder)
 
 NS_IMETHODIMP nsDBFolderInfo::SetSortOrder(nsMsgViewSortOrderValue aSortOrder)
 {
-  return SetViewSortPref(m_summary, "sortOrder", static_cast<uint32_t>(aSortOrder));
+  nsMsgViewSortOrderValue defaultSortOrder = 0;
+  m_summary->GetDefaultSortOrder(&defaultSortOrder);
+  return SetViewSortPref(m_summary, "sortOrder", static_cast<uint32_t>(aSortOrder),
+                         static_cast<uint32_t>(defaultSortOrder));
 }
 
 NS_IMETHODIMP nsDBFolderInfo::SetKnownArtsSet(const char *newsArtSet)
