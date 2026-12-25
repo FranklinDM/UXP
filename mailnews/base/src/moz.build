@@ -24,8 +24,6 @@ SOURCES += [
     'nsMsgContentPolicy.cpp',
     'nsMsgCopyService.cpp',
     'nsMsgDBView.cpp',
-    'nsMsgFolderCache.cpp',
-    'nsMsgFolderCacheElement.cpp',
     'nsMsgFolderCompactor.cpp',
     'nsMsgFolderDataSource.cpp',
     'nsMsgFolderNotificationService.cpp',
@@ -67,6 +65,7 @@ elif CONFIG['MOZ_WIDGET_TOOLKIT'] == 'cocoa':
 EXTRA_COMPONENTS += [
     'folderLookupService.js',
     'msgAsyncPrompter.js',
+    'msgFolderCacheStore.js',
     'newMailNotificationService.js',
 ]
 

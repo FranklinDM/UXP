@@ -1,0 +1,28 @@
+/* -*- Mode: IDL; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+#include "nsISupports.idl"
+
+interface nsIFile;
+interface nsIUTF8StringEnumerator;
+
+/**
+ * JSON-backed store for folder cache properties that do not live in .msf files
+ * (such as account roots, MRUTime, LastPurgeTime, and extension properties).
+ */
+[scriptable, uuid(8c6f3e2a-4d1b-4a8e-9b2c-7f1e5a3d9c01)]
+interface nsIMsgFolderCacheStore : nsISupports
+{
+  void load(in nsIFile aFile);
+  void save(in nsIFile aFile);
+
+  nsIUTF8StringEnumerator getKeys();
+  nsIUTF8StringEnumerator getPropertyNames(in ACString aKey);
+  AUTF8String getProperty(in ACString aKey, in ACString aProp);
+  void setProperty(in ACString aKey, in ACString aProp, in AUTF8String aValue);
+  void removeProperty(in ACString aKey, in ACString aProp);
+  void removeEntry(in ACString aKey);
+  void clear();
+};

@@ -215,6 +215,9 @@
 #define NS_MSGFOLDERCACHE_CONTRACTID \
 	"@mozilla.org/messenger/msgFolderCache;1"
 
+#define NS_MSGFOLDERCACHESTORE_CONTRACTID \
+	"@mozilla.org/mail/folder-cache-store;1"
+
 /* bcdca970-3b22-11d3-8d76-00805f8a6617 */
 #define NS_MSGFOLDERCACHE_CID \
 { 0xbcdca970, 0x3b22, 0x11d3,  \
