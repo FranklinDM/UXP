@@ -2404,6 +2404,11 @@ NS_IMETHODIMP nsImapService::EnsureFolderExists(nsIMsgFolder *parent,
   nsresult rv;
 
   char hierarchyDelimiter = GetHierarchyDelimiter(parent);
+  if (hierarchyDelimiter == kOnlineHierarchySeparatorUnknown) {
+    // Don't send CREATE with the unknown delimiter placeholder '^' (e.g.,
+    // "[Gmail]^Junk"). Wait until folder discovery populates the real one.
+    return NS_ERROR_NOT_AVAILABLE;
+  }
   rv = CreateStartOfImapUrl(EmptyCString(), getter_AddRefs(imapUrl), parent, urlListener, urlSpec, hierarchyDelimiter);
   if (NS_SUCCEEDED(rv) && imapUrl)
   {

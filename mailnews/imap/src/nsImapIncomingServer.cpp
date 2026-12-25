@@ -1214,9 +1214,12 @@ NS_IMETHODIMP nsImapIncomingServer::PossibleImapMailbox(const nsACString& folder
 
       // online name needs to use the correct hierarchy delimiter (I think...)
       // or the canonical path - one or the other, but be consistent.
-      MsgReplaceChar(dupFolderPath, '/', hierarchyDelimiter);
-      if (hierarchyDelimiter != '/')
-        nsImapUrl::UnescapeSlashes(dupFolderPath.BeginWriting());
+      if (hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
+        MsgReplaceChar(dupFolderPath, '/', hierarchyDelimiter);
+        if (hierarchyDelimiter != '/') {
+          nsImapUrl::UnescapeSlashes(dupFolderPath.BeginWriting());
+        }
+      }
 
       // GMail gives us a localized name for the inbox but doesn't let
       // us select that localized name.
@@ -1225,8 +1228,10 @@ NS_IMETHODIMP nsImapIncomingServer::PossibleImapMailbox(const nsACString& folder
       else if (onlineName.IsEmpty() || !onlineName.Equals(dupFolderPath))
         imapFolder->SetOnlineName(dupFolderPath);
 
-      if (hierarchyDelimiter != '/')
+      if (hierarchyDelimiter != '/' &&
+          hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
         nsImapUrl::UnescapeSlashes(folderName.BeginWriting());
+      }
       if (NS_SUCCEEDED(CopyMUTF7toUTF16(folderName, unicodeName)))
         child->SetPrettyName(unicodeName);
     }

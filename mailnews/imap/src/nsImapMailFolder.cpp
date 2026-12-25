@@ -1007,16 +1007,20 @@ NS_IMETHODIMP nsImapMailFolder::CreateClientSubfolderInfo(const nsACString& fold
     if (NS_SUCCEEDED(rv))
     {
       nsAutoCString onlineName(m_onlineFolderName);
-      if (!onlineName.IsEmpty())
+      if (!onlineName.IsEmpty() &&
+          hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
         onlineName.Append(hierarchyDelimiter);
+      }
       onlineName.Append(NS_LossyConvertUTF16toASCII(folderNameStr));
       imapFolder->SetVerifiedAsOnlineFolder(true);
       imapFolder->SetOnlineName(onlineName);
       imapFolder->SetHierarchyDelimiter(hierarchyDelimiter);
       imapFolder->SetBoxFlags(flags);
       if (folderInfo) {
-        static_cast<nsDBFolderInfo*>(folderInfo.get())->SetIMAPHierarchySeparator(
-          static_cast<int16_t>(hierarchyDelimiter));
+        if (hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
+          static_cast<nsDBFolderInfo*>(folderInfo.get())->SetIMAPHierarchySeparator(
+            static_cast<int16_t>(hierarchyDelimiter));
+        }
         folderInfo->SetUint32Property("boxFlags", static_cast<uint32_t>(flags));
         folderInfo->SetCharProperty("onlineName", onlineName);
       }
@@ -1200,7 +1204,7 @@ NS_IMETHODIMP nsImapMailFolder::GetOnlineDelimiter(char* onlineDelimiter)
 NS_IMETHODIMP nsImapMailFolder::SetHierarchyDelimiter(char aHierarchyDelimiter)
 {
   m_hierarchyDelimiter = aHierarchyDelimiter;
-  if (mDatabase) {
+  if (mDatabase && aHierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
     nsCOMPtr<nsIDBFolderInfo> folderInfo;
     if (NS_SUCCEEDED(mDatabase->GetDBFolderInfo(getter_AddRefs(folderInfo))) &&
         folderInfo) {
@@ -2039,8 +2043,10 @@ NS_IMETHODIMP nsImapMailFolder::WriteToSummaryHeader()
     if (NS_SUCCEEDED(mDatabase->GetDBFolderInfo(getter_AddRefs(folderInfo))) &&
         folderInfo) {
       folderInfo->SetUint32Property("boxFlags", static_cast<uint32_t>(m_boxFlags));
-      static_cast<nsDBFolderInfo*>(folderInfo.get())->SetIMAPHierarchySeparator(
-        static_cast<int16_t>(m_hierarchyDelimiter));
+      if (m_hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
+        static_cast<nsDBFolderInfo*>(folderInfo.get())->SetIMAPHierarchySeparator(
+          static_cast<int16_t>(m_hierarchyDelimiter));
+      }
       if (!m_onlineFolderName.IsEmpty()) {
         folderInfo->SetCharProperty("onlineName", m_onlineFolderName);
       }
@@ -2150,8 +2156,10 @@ nsImapMailFolder::GetDBFolderInfoAndDB(nsIDBFolderInfo **folderInfo, nsIMsgDatab
 
       nsCString onlineCName;
       rv = nsImapURI2FullName(kImapRootURI, hostname.get(), uri.get(), getter_Copies(onlineCName));
-      if (m_hierarchyDelimiter != '/')
+      if (m_hierarchyDelimiter != '/' &&
+          m_hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
         MsgReplaceChar(onlineCName, '/', m_hierarchyDelimiter);
+      }
       m_onlineFolderName.Assign(onlineCName);
       CopyASCIItoUTF16(onlineCName, autoOnlineName);
     }
@@ -8927,8 +8935,10 @@ NS_IMETHODIMP nsImapMailFolder::RenameClient(nsIMsgWindow *msgWindow, nsIMsgFold
     {
       nsAutoCString onlineName(m_onlineFolderName);
 
-      if (!onlineName.IsEmpty())
+      if (!onlineName.IsEmpty() &&
+          hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
         onlineName.Append(hierarchyDelimiter);
+      }
       onlineName.Append(NS_LossyConvertUTF16toASCII(folderNameStr));
       imapFolder->SetVerifiedAsOnlineFolder(true);
       imapFolder->SetOnlineName(onlineName);
@@ -9048,7 +9058,10 @@ NS_IMETHODIMP nsImapMailFolder::RenameSubFolders(nsIMsgWindow *msgWindow, nsIMsg
     nsCString onlineName;
     GetOnlineName(onlineName);
     nsAutoCString onlineCName(onlineName);
-    onlineCName.Append(hierarchyDelimiter);
+    if (!onlineCName.IsEmpty() &&
+        hierarchyDelimiter != kOnlineHierarchySeparatorUnknown) {
+      onlineCName.Append(hierarchyDelimiter);
+    }
     onlineCName.Append(utf7LeafName);
     if (imapFolder)
     {
