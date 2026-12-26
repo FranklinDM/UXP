@@ -9,6 +9,7 @@
 
 #include "jsapi.h"
 #include "xpcpublic.h"
+#include "prenv.h"
 
 #include "nsIAddonInterposition.h"
 #include "nsIAppStartup.h"
@@ -1274,7 +1275,8 @@ nsXREDirProvider::GetProfileDir(nsIFile* *aResult)
 }
 
 nsresult
-nsXREDirProvider::GetUserDataDirectoryHome(nsIFile** aFile, bool aLocal)
+nsXREDirProvider::GetUserDataDirectoryHome(nsIFile** aFile, bool aLocal,
+                                           bool aForceLegacy)
 {
   // Copied from nsAppFileLocationProvider (more or less)
   nsresult rv;
@@ -1323,10 +1325,21 @@ nsXREDirProvider::GetUserDataDirectoryHome(nsIFile** aFile, bool aLocal)
 
   rv = NS_NewLocalFile(path, true, getter_AddRefs(localDir));
 #elif defined(XP_UNIX)
-  const char* homeDir = getenv("HOME");
-  if (!homeDir || !*homeDir)
+  const char* homeDir = PR_GetEnv("HOME");
+  if (!homeDir || !*homeDir) {
     return NS_ERROR_FAILURE;
+  }
 
+#if defined(MOZ_WIDGET_GTK)
+  if (aLocal) {
+    rv = nsXREDirProvider::GetLegacyOrXDGCachePath(homeDir,
+                                                   getter_AddRefs(localDir));
+  } else {
+    rv = nsXREDirProvider::GetLegacyOrXDGHomePath(homeDir,
+                                                  getter_AddRefs(localDir),
+                                                  aForceLegacy);
+  }
+#else
   if (aLocal) {
     // If $XDG_CACHE_HOME is defined use it, otherwise use $HOME/.cache.
     const char* cacheHome = getenv("XDG_CACHE_HOME");
@@ -1336,13 +1349,15 @@ nsXREDirProvider::GetUserDataDirectoryHome(nsIFile** aFile, bool aLocal)
     } else {
       rv = NS_NewNativeLocalFile(nsDependentCString(homeDir), true,
                                  getter_AddRefs(localDir));
-      if (NS_SUCCEEDED(rv))
+      if (NS_SUCCEEDED(rv)) {
         rv = localDir->AppendNative(NS_LITERAL_CSTRING(".cache"));
+      }
     }
   } else {
     rv = NS_NewNativeLocalFile(nsDependentCString(homeDir), true,
                                getter_AddRefs(localDir));
   }
+#endif
 #else
 #error "Don't know how to get product dir on your platform"
 #endif
@@ -1355,7 +1370,7 @@ nsresult
 nsXREDirProvider::GetSysUserExtensionsDirectory(nsIFile** aFile)
 {
   nsCOMPtr<nsIFile> localDir;
-  nsresult rv = GetUserDataDirectoryHome(getter_AddRefs(localDir), false);
+  nsresult rv = GetUserDataDirectoryHome(getter_AddRefs(localDir), false, true);
   NS_ENSURE_SUCCESS(rv, rv);
 
   rv = AppendSysUserExtensionPath(localDir);
@@ -1476,6 +1491,190 @@ nsXREDirProvider::AppendSysUserExtensionPath(nsIFile* aFile)
 }
 
 
+#if defined(MOZ_WIDGET_GTK)
+bool
+nsXREDirProvider::IsForceLegacyHome()
+{
+#if !defined(MOZ_LEGACY_HOME)
+  const char* legacyhomedir = PR_GetEnv("MOZ_LEGACY_HOME");
+  return legacyhomedir && legacyhomedir[0] == '1';
+#else
+  return true;
+#endif
+}
+
+/* static */
+nsresult
+nsXREDirProvider::AppendFromAppData(nsIFile* aFile, bool aIsDotted)
+{
+  if (!gAppData) {
+    return NS_OK;
+  }
+
+  if (gAppData->profile) {
+    nsAutoCString profile(gAppData->profile);
+    nsresult rv = aFile->AppendRelativeNativePath(profile);
+    NS_ENSURE_SUCCESS(rv, rv);
+  } else {
+    nsAutoCString vendor(gAppData->vendor);
+    nsAutoCString appName(gAppData->name);
+    ToLowerCase(vendor);
+    ToLowerCase(appName);
+
+    nsAutoCString vendorDir;
+    if (aIsDotted) {
+      vendorDir.Assign('.');
+    }
+    vendorDir.Append(vendor);
+    nsresult rv = aFile->AppendRelativeNativePath(vendorDir);
+    NS_ENSURE_SUCCESS(rv, rv);
+    rv = aFile->AppendRelativeNativePath(appName);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  return NS_OK;
+}
+
+bool
+nsXREDirProvider::LegacyHomeExists(nsIFile** aFile)
+{
+  bool exists = false;
+  const char* homeEnv = PR_GetEnv("HOME");
+  if (!homeEnv || !*homeEnv) {
+    return false;
+  }
+  nsDependentCString homeDir(homeEnv);
+  nsCOMPtr<nsIFile> localDir;
+  nsCOMPtr<nsIFile> parentDir;
+
+  nsresult rv = NS_NewNativeLocalFile(homeDir, true, getter_AddRefs(localDir));
+  NS_ENSURE_SUCCESS(rv, false);
+
+  rv = localDir->Clone(getter_AddRefs(parentDir));
+  NS_ENSURE_SUCCESS(rv, false);
+
+  rv = AppendFromAppData(localDir, true);
+  NS_ENSURE_SUCCESS(rv, false);
+
+  rv = localDir->Exists(&exists);
+  NS_ENSURE_SUCCESS(rv, false);
+
+  if (!exists) {
+    nsCOMPtr<nsIFile> userDir;
+    rv = parentDir->Clone(getter_AddRefs(userDir));
+    NS_ENSURE_SUCCESS(rv, false);
+
+    nsAutoCString mozUserDir(NS_LITERAL_CSTRING(MOZ_USER_DIR));
+    rv = userDir->AppendRelativeNativePath(mozUserDir);
+    NS_ENSURE_SUCCESS(rv, false);
+
+    rv = userDir->Exists(&exists);
+    NS_ENSURE_SUCCESS(rv, false);
+  }
+
+  if (aFile) {
+    parentDir.forget(aFile);
+  }
+
+  return exists;
+}
+
+/* static */
+nsresult
+nsXREDirProvider::GetLegacyOrXDGEnvValue(const char* aHomeDir,
+                                         const char* aEnvName,
+                                         const nsACString& aSubdir,
+                                         nsIFile** aFile)
+{
+  nsCOMPtr<nsIFile> localDir;
+  nsresult rv = NS_OK;
+
+  const char* envValue = PR_GetEnv(aEnvName);
+  if (envValue && *envValue) {
+    rv = NS_NewNativeLocalFile(nsDependentCString(envValue), true,
+                               getter_AddRefs(localDir));
+  }
+
+  // Per XDG Base Directory Spec 0.8, ignore relative/invalid env values.
+  if (NS_FAILED(rv) || !envValue || !*envValue) {
+    rv = NS_NewNativeLocalFile(nsDependentCString(aHomeDir), true,
+                               getter_AddRefs(localDir));
+    NS_ENSURE_SUCCESS(rv, rv);
+    rv = localDir->AppendNative(aSubdir);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  localDir.forget(aFile);
+  return NS_OK;
+}
+
+/* static */
+nsresult
+nsXREDirProvider::GetLegacyOrXDGCachePath(const char* aHomeDir,
+                                          nsIFile** aFile)
+{
+  return GetLegacyOrXDGEnvValue(aHomeDir, "XDG_CACHE_HOME",
+                                NS_LITERAL_CSTRING(".cache"), aFile);
+}
+
+/* static */
+nsresult
+nsXREDirProvider::GetLegacyOrXDGConfigHome(const char* aHomeDir,
+                                           nsIFile** aFile)
+{
+  return GetLegacyOrXDGEnvValue(aHomeDir, "XDG_CONFIG_HOME",
+                                NS_LITERAL_CSTRING(".config"), aFile);
+}
+
+/* static */
+nsresult
+nsXREDirProvider::GetLegacyOrXDGHomePath(const char* aHomeDir,
+                                         nsIFile** aFile,
+                                         bool aForceLegacy)
+{
+  nsCOMPtr<nsIFile> parentDir;
+  bool exists = LegacyHomeExists(getter_AddRefs(parentDir));
+  if (exists || IsForceLegacyHome() || aForceLegacy) {
+    parentDir.forget(aFile);
+    return NS_OK;
+  }
+
+  nsCOMPtr<nsIFile> localDir;
+  nsAutoCString mozUserDir(NS_LITERAL_CSTRING(MOZ_USER_DIR));
+  if (mozUserDir.get()[0] == '.') {
+    nsresult rv = NS_NewNativeLocalFile(nsDependentCString(aHomeDir), true,
+                                        getter_AddRefs(localDir));
+    NS_ENSURE_SUCCESS(rv, rv);
+    rv = localDir->AppendRelativeNativePath(mozUserDir);
+    NS_ENSURE_SUCCESS(rv, rv);
+  } else {
+    if (!gAppData) {
+      return NS_OK;
+    }
+
+    if (gAppData->profile) {
+      nsresult rv = NS_NewNativeLocalFile(nsDependentCString(aHomeDir), true,
+                                          getter_AddRefs(localDir));
+      NS_ENSURE_SUCCESS(rv, rv);
+    } else {
+      nsresult rv = GetLegacyOrXDGConfigHome(aHomeDir, getter_AddRefs(localDir));
+      NS_ENSURE_SUCCESS(rv, rv);
+      rv = localDir->Clone(getter_AddRefs(parentDir));
+      NS_ENSURE_SUCCESS(rv, rv);
+    }
+
+    nsresult rv = AppendFromAppData(localDir, false);
+    NS_ENSURE_SUCCESS(rv, rv);
+  }
+
+  if (aFile) {
+    parentDir.forget(aFile);
+  }
+
+  return EnsureDirectoryExists(localDir);
+}
+#endif  // defined(MOZ_WIDGET_GTK)
+
 nsresult
 nsXREDirProvider::AppendProfilePath(nsIFile* aFile,
                                     const nsACString* aProfileName,
@@ -1537,7 +1736,11 @@ nsXREDirProvider::AppendProfilePath(nsIFile* aFile,
   nsAutoCString folder;
   // Make it hidden (by starting with "."), except when local (the
   // profile is already under ~/.cache or XDG_CACHE_HOME).
-  if (!aLocal)
+  if (!aLocal
+#if defined(MOZ_WIDGET_GTK)
+      && (IsForceLegacyHome() || LegacyHomeExists(nullptr))
+#endif
+  )
     folder.Assign('.');
 
   if (!profile.IsEmpty()) {
