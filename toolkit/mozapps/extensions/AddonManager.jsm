@@ -2891,6 +2891,29 @@ this.AddonManager = {
     return AddonManagerInternal.escapeAddonURI(aAddon, aUri, aAppVersion);
   },
 
+  getCompatTargetMap: function() {
+#ifdef UXP_APPCOMPAT_GUID
+    try {
+      let raw = Services.prefs.getCharPref("extensions.guid.appCompatTargets");
+      if (raw) {
+        let map = JSON.parse(raw);
+        if (map && typeof map === "object") {
+          return map;
+        }
+      }
+    } catch (e) {}
+#endif
+    return {};
+  },
+
+  getCompatTargetVersion: function(aAppId) {
+    let map = this.getCompatTargetMap();
+    if (Object.prototype.hasOwnProperty.call(map, aAppId)) {
+      return String(map[aAppId]);
+    }
+    return null;
+  },
+
   get shutdown() {
     return gShutdownBarrier.client;
   },

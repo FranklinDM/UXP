@@ -63,9 +63,6 @@ const BLANK_DB = function() {
 }
 
 const TOOLKIT_ID     = "toolkit@mozilla.org";
-#ifdef UXP_APPCOMPAT_GUID
-const APPCOMPATID    = Services.prefs.getCharPref("extensions.guid.appCompatId");
-#endif
 Cu.import("resource://gre/modules/Log.jsm");
 const LOGGER_ID = "addons.repository";
 
@@ -1253,12 +1250,8 @@ this.AddonRepository = {
     let results = [];
 
     function isSameApplication(aAppNode) {
-#ifdef UXP_APPCOMPAT_GUID
-      if (self._getTextContent(aAppNode) == Services.appinfo.ID ||
-          self._getTextContent(aAppNode) == APPCOMPATID) {
-#else
-      if (self._getTextContent(aAppNode) == Services.appinfo.ID) {
-#endif
+      let id = self._getTextContent(aAppNode);
+      if (id == Services.appinfo.ID || AddonManager.getCompatTargetVersion(id) !== null) {
         return true;
       }
       return false;

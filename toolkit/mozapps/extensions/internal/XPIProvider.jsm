@@ -134,11 +134,6 @@ const RDFURI_INSTALL_MANIFEST_ROOT    = "urn:mozilla:install-manifest";
 const PREFIX_NS_EM                    = "http://www.mozilla.org/2004/em-rdf#";
 
 const TOOLKIT_ID                      = "toolkit@mozilla.org";
-#ifdef UXP_APPCOMPAT_GUID
-const APPCOMPATID                     = Services.prefs.getCharPref("extensions.guid.appCompatId");
-const APPCOMPATVERSION                = Services.prefs.getCharPref("extensions.guid.appCompatVersion");
-#endif
-
 // The value for this is in Makefile.in
 #expand const DB_SCHEMA                       = __MOZ_EXTENSIONS_DB_SCHEMA__;
 XPCOMUtils.defineConstant(this, "DB_SCHEMA", DB_SCHEMA);
@@ -6359,17 +6354,18 @@ AddonInternal.prototype = {
 #endif
 
     let version;
+    let compatTargetVersion = AddonManager.getCompatTargetVersion(app.id);
     if (app.id == Services.appinfo.ID) {
       version = aAppVersion;
-#ifdef UXP_APPCOMPAT_GUID
       this.native = true;
     }
-    else if (app.id == APPCOMPATID) {
-     version = APPCOMPATVERSION;
+    else if (compatTargetVersion !== null) {
+      if (compatTargetVersion == "*") {
+        return true;
+      }
+      version = compatTargetVersion;
       if (this.type != "extension")
-        //Only allow extensions in AppCompat GUID compatibility mode
         return false;
-#endif
     }
     else if (app.id == TOOLKIT_ID) {
 #ifdef UXP_APPCOMPAT_GUID
@@ -6397,11 +6393,8 @@ AddonInternal.prototype = {
 
       // Extremely old extensions should not be compatible by default.
       let minCompatVersion;
-#ifdef UXP_APPCOMPAT_GUID
-      if (app.id == Services.appinfo.ID || app.id == APPCOMPATID)
-#else
-      if (app.id == Services.appinfo.ID)
-#endif
+      if (app.id == Services.appinfo.ID ||
+          AddonManager.getCompatTargetVersion(app.id) !== null)
         minCompatVersion = XPIProvider.minCompatibleAppVersion;
       else if (app.id == TOOLKIT_ID)
         minCompatVersion = XPIProvider.minCompatiblePlatformVersion;
@@ -6432,7 +6425,7 @@ AddonInternal.prototype = {
     // Only do this for extensions. Other types should not be allowed.
     if (this.type == "extension") {
       for (let targetApp of this.targetApplications) {
-        if (targetApp.id == APPCOMPATID) // AppCompat GUID
+        if (AddonManager.getCompatTargetVersion(targetApp.id) !== null)
           return targetApp;
       }
     }

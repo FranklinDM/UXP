@@ -27,8 +27,6 @@ const PREFIX_THEME                    = "urn:mozilla:theme:";
 const XMLURI_PARSE_ERROR              = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
 
 const TOOLKIT_ID                      = "toolkit@mozilla.org";
-const APPCOMPATID                     = Services.prefs.getCharPref("extensions.guid.appCompatId");
-const APPCOMPATVERSION                = Services.prefs.getCharPref("extensions.guid.appCompatVersion");
 
 const PREF_UPDATE_REQUIREBUILTINCERTS = "extensions.update.requireBuiltInCerts";
 const PREF_EM_MIN_COMPAT_APP_VERSION  = "extensions.minCompatibleAppVersion";
@@ -525,18 +523,17 @@ function parseJSONManifest(aId, aUpdateKey, aRequest, aManifestData) {
         maxVersion: getRequiredProperty(app, "max_version", "string"),
       }
     }
-#ifdef UXP_APPCOMPAT_GUID
-    else if (APPCOMPATID in applications) {
-      logger.debug("update.json: Dual-GUID targetApplication");
-      app = getProperty(applications, APPCOMPATID, "object");
+    else if (Object.keys(AddonManager.getCompatTargetMap()).some(id => id in applications)) {
+      let compatId = Object.keys(AddonManager.getCompatTargetMap()).find(id => id in applications);
+      logger.debug("update.json: compatTarget targetApplication");
+      app = getProperty(applications, compatId, "object");
 
       appEntry = {
-        id: APPCOMPATID,
+        id: compatId,
         minVersion: getRequiredProperty(app, "min_version", "string"),
         maxVersion: getRequiredProperty(app, "max_version", "string"),
       }
     }
-#endif
     else if (TOOLKIT_ID in applications) {
       logger.debug("update.json: Toolkit targetApplication");
       app = getProperty(applications, TOOLKIT_ID, "object");
@@ -551,21 +548,24 @@ function parseJSONManifest(aId, aUpdateKey, aRequest, aManifestData) {
       logger.debug("update.json: Mozilla Compatiblity Mode");
       app = getProperty(applications, "gecko", "object");
 
-      appEntry = {
 #ifdef MOZ_PHOENIX
-        id: APPCOMPATID,
+      let compatMap = AddonManager.getCompatTargetMap();
+      let compatIds = Object.keys(compatMap);
+      let compatId = compatIds.length ? compatIds[0] : null;
+      let compatVersion = compatId ? String(compatMap[compatId]) : null;
+      appEntry = {
+        id: compatId || TOOLKIT_ID,
         minVersion: getProperty(app, "strict_min_version", "string",
                                 Services.prefs.getCharPref(PREF_EM_MIN_COMPAT_APP_VERSION)),
+        maxVersion: compatVersion || '*',
+      };
 #else
+      appEntry = {
         id: TOOLKIT_ID,
         minVersion: platformVersion,
-#endif
-#if defined(MOZ_PHOENIX) && defined(UXP_APPCOMPAT_GUID)
-        maxVersion: APPCOMPATVERSION,
-#else
         maxVersion: '*',
-#endif
       };
+#endif
     }
     else {
       continue;
@@ -835,12 +835,14 @@ function matchesVersions(aUpdate, aAppVersion, aPlatformVersion,
       return (Services.vc.compare(aAppVersion, app.minVersion) >= 0) &&
              (aIgnoreMaxVersion || (Services.vc.compare(aAppVersion, app.maxVersion) <= 0));
     }
-#ifdef UXP_APPCOMPAT_GUID
-    if (app.id == APPCOMPATID) {
-      return (Services.vc.compare(aAppVersion, app.minVersion) >= 0) &&
-             (aIgnoreMaxVersion || (Services.vc.compare(aAppVersion, app.maxVersion) <= 0));
+    let compatVer = AddonManager.getCompatTargetVersion(app.id);
+    if (compatVer !== null) {
+      if (compatVer == "*") {
+        return true;
+      }
+      return (Services.vc.compare(compatVer, app.minVersion) >= 0) &&
+             (aIgnoreMaxVersion || (Services.vc.compare(compatVer, app.maxVersion) <= 0));
     }
-#endif
     if (app.id == TOOLKIT_ID) {
       result = (Services.vc.compare(aPlatformVersion, app.minVersion) >= 0) &&
                (aIgnoreMaxVersion || (Services.vc.compare(aPlatformVersion, app.maxVersion) <= 0));
@@ -898,12 +900,8 @@ this.AddonUpdateChecker = {
         if (aIgnoreCompatibility) {
           for (let targetApp of update.targetApplications) {
             let id = targetApp.id;
-#ifdef UXP_APPCOMPAT_GUID
-            if (id == Services.appinfo.ID || id == APPCOMPATID ||
+            if (id == Services.appinfo.ID || AddonManager.getCompatTargetVersion(id) !== null ||
                 id == TOOLKIT_ID)
-#else
-            if (id == Services.appinfo.ID || id == TOOLKIT_ID)
-#endif
               return update;
           }
         }
